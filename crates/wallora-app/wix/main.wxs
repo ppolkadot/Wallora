@@ -101,6 +101,12 @@
                             Source='crates\wallora-app\wix\License.rtf'
                             KeyPath='yes'/>
                     </Component>
+                    <Component Id='ThirdPartyNotices' Guid='*'>
+                        <File Id='ThirdPartyNoticesFile'
+                            DiskId='1'
+                            Source='THIRD_PARTY.md'
+                            KeyPath='yes'/>
+                    </Component>
                     
                     <Directory Id='Bin' Name='bin'>
                         <Component Id='binary0' Guid='*'>
@@ -130,6 +136,7 @@
               the license sidecar file from the installer.
             -->
             <ComponentRef Id='License'/>
+            <ComponentRef Id='ThirdPartyNotices'/>
             
             <ComponentRef Id='binary0'/>
         </Feature>

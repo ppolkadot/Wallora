@@ -71,7 +71,7 @@ impl ProviderError {
                 )
             }
             Self::RateLimited { retry_after: None } => {
-                "Rate limit reached. Wait 60 seconds before retrying.".to_string()
+                "Rate limit reached. Try again later.".to_string()
             }
             Self::Busy => "Too many requests queued, try again.".to_string(),
             Self::Timeout => "The request to Wallhaven timed out. Try again.".to_string(),
@@ -85,5 +85,23 @@ impl ProviderError {
             }
             Self::OriginRejected => "Blocked a request to an unauthorized origin.".to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_message_includes_cooldown_only_when_exposed() {
+        let with_timing = ProviderError::RateLimited {
+            retry_after: Some(Duration::from_secs(12)),
+        }
+        .user_message();
+        assert!(with_timing.contains("12 seconds"), "{with_timing}");
+
+        let without_timing = ProviderError::RateLimited { retry_after: None }.user_message();
+        assert!(!without_timing.contains("60"), "{without_timing}");
+        assert!(without_timing.contains("Rate limit"), "{without_timing}");
     }
 }

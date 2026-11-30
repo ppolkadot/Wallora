@@ -257,6 +257,58 @@ fn page(
 }
 
 #[tokio::test]
+async fn renew_review_tag_warm_page_one_failure_blocks_later_pages() {
+    let provider = FakeProvider::new(
+        |_, _| unreachable!(),
+        |_, _| Ok(page(&["old"], 1, 2, None, None)),
+    );
+    let down = FakeProvider::new(|_, _| unreachable!(), |_, _| Err(ProviderError::Timeout));
+    let recovered = FakeProvider::new(
+        |_, _| unreachable!(),
+        |_, _| Ok(page(&["new"], 1, 2, None, None)),
+    );
+    let mut session = guest_session();
+    let mut controller = TagPageController::from_session(&session);
+    let first = controller.open_tag(1, None).unwrap().page;
+    controller.apply_page_response(&mut session, fetch_page(&provider, first).await);
+    let refresh = controller.refresh_keeping_warm().unwrap().page;
+    controller.apply_page_response(&mut session, fetch_page(&down, refresh).await);
+    assert_eq!(controller.items()[0].id.as_str(), "old");
+    assert!(controller.request_page(2).is_none());
+    let retry = controller.retry_items().unwrap();
+    assert_eq!(retry.page, 1);
+    controller.apply_page_response(&mut session, fetch_page(&recovered, retry).await);
+    assert_eq!(controller.items()[0].id.as_str(), "new");
+    assert_eq!(controller.request_next_page().unwrap().page, 2);
+}
+
+#[tokio::test]
+async fn renew_review_uploader_warm_page_one_failure_blocks_later_pages() {
+    let provider = FakeProvider::new(
+        |_, _| unreachable!(),
+        |_, _| Ok(page(&["old"], 1, 2, None, None)),
+    );
+    let down = FakeProvider::new(|_, _| unreachable!(), |_, _| Err(ProviderError::Timeout));
+    let recovered = FakeProvider::new(
+        |_, _| unreachable!(),
+        |_, _| Ok(page(&["new"], 1, 2, None, None)),
+    );
+    let mut session = guest_session();
+    let mut controller = UploaderController::from_session(&session);
+    let first = controller.open_uploader("fixtures").unwrap();
+    controller.apply_response(&mut session, fetch_page(&provider, first).await);
+    let refresh = controller.refresh_keeping_warm().unwrap();
+    controller.apply_response(&mut session, fetch_page(&down, refresh).await);
+    assert_eq!(controller.items()[0].id.as_str(), "old");
+    assert!(controller.request_page(2).is_none());
+    let retry = controller.retry().unwrap();
+    assert_eq!(retry.page, 1);
+    controller.apply_response(&mut session, fetch_page(&recovered, retry).await);
+    assert_eq!(controller.items()[0].id.as_str(), "new");
+    assert_eq!(controller.request_next_page().unwrap().page, 2);
+}
+
+#[tokio::test]
 async fn tag_page_loads_metadata_and_id_search_paginates_dedups_retries_and_drops_stale() {
     let fail_meta = Arc::new(Mutex::new(true));
     let fail_p2 = Arc::new(Mutex::new(true));

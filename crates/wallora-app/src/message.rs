@@ -1,9 +1,11 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Instant;
 
-use iced::Size;
+use iced::{Size, window};
 use wallora_core::domain::{
-    AccountId, Category, Purity, SessionScope, SortOrder, Sorting, TopRange, Wallpaper, WallpaperId,
+    AccountId, BackdropMode, Category, Purity, SessionScope, SortOrder, Sorting, TopRange,
+    Wallpaper, WallpaperId,
 };
 use wallora_core::provider::ProviderError;
 use wallora_core::services::cache::{CacheError, CacheStats};
@@ -33,7 +35,7 @@ pub enum Route {
 impl Route {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Home => "Home",
+            Self::Home => "Browse",
             Self::Search => "Search",
             Self::Collections => "Collections",
             Self::Tag(_) => "Tag",
@@ -147,11 +149,25 @@ pub enum Message {
     SearchResolutionsChanged(String),
     SearchRatiosChanged(String),
     SearchColorsChanged(String),
+    SearchOpenSimilarWallpaperHandOff(WallpaperId),
 
     // Shared gallery & thumbnails
     GalleryRefresh(GalleryKind),
     GalleryRetry(GalleryKind),
     GallerySelectTile {
+        kind: GalleryKind,
+        index: usize,
+    },
+    GalleryOpenTile {
+        kind: GalleryKind,
+        index: usize,
+    },
+    GalleryOpenQuickLook,
+    GalleryHoverEnter {
+        kind: GalleryKind,
+        index: usize,
+    },
+    GalleryHoverExit {
         kind: GalleryKind,
         index: usize,
     },
@@ -179,17 +195,82 @@ pub enum Message {
     },
     OpenUnsupportedFeature(UnsupportedFeature),
     OpenSiteGap(SiteGapAction),
+    WindowOpened(window::Id),
+    WindowVibrancyApplied(bool),
     WindowResized(Size),
+    WindowMaximizedChanged {
+        id: window::Id,
+        maximized: bool,
+    },
+    WindowRescaled(window::Id),
+    WindowCloseRequested,
+    WindowMinimizeRequested,
+    WindowToggleMaximizeRequested,
+    WindowDragStart,
+    WindowDragResize(window::Direction),
+    TrafficLightsHover(bool),
+    ToggleSidebar,
+    ToggleInspector,
+    SetTileTargetWidth(u16),
+    AdjustTileTargetWidth(i16),
+    ToggleTileFitMode,
+    ToggleAlwaysShowMeta(bool),
+    SetUiScalePercent(u16),
+    AdjustUiScalePercent(i16),
+    ResetUiScale,
+    SetBackdropMode(BackdropMode),
+    ToggleReduceMotion(bool),
+    ResetReduceMotionToSystem,
+    ToggleMacosTrafficLights(bool),
+    CopyDiagnosticPath(String),
+    FocusNext,
+    FocusPrevious,
+    FocusSearchShortcut,
+    OpenSpotlight,
+    SpotlightQueryChanged(String),
+    SpotlightInsertToken(&'static str),
+    SpotlightSubmit,
+    OpenShortcutHelp,
+    ToggleWallhavenHub,
+    DismissNotice,
+    DismissToast,
+    AnimationTick(Instant),
+    EscapePressed {
+        captured: bool,
+    },
+    ToggleCompactMenu,
+    DismissOverlay,
     RuntimeGalleryKey(GridKey),
-    SearchKeyFocusChecked {
+    GalleryFocusChecked {
+        kind: GalleryKind,
         key: GridKey,
-        any_input_focused: bool,
+        gallery_focused: bool,
     },
 
-    // Wallpaper detail & original download
+    // Search visual presets
+    SearchPresetResolution(String),
+    SearchPresetRatio(String),
+    SearchPresetColor(String),
+    SearchRemoveAtleast,
+    SearchRemoveResolution(String),
+    SearchRemoveRatio(String),
+    SearchRemoveColor,
+
+    // Wallpaper detail, Quick Look theater & original download
     DetailBack,
+    DetailStepPrev,
+    DetailStepNext,
+    DetailToggleActualPixels,
+    DetailToggleWebTools,
+    DetailSearchColor(String),
     DetailRetryMetadata,
     DetailMetadataLoaded {
+        op_id: u64,
+        scope: SessionScope,
+        id: WallpaperId,
+        result: Box<Result<Wallpaper, ProviderError>>,
+    },
+    InspectorMetadataLoaded {
         op_id: u64,
         scope: SessionScope,
         id: WallpaperId,
@@ -201,6 +282,12 @@ pub enum Message {
         id: WallpaperId,
         fallback_used: bool,
         result: Result<LoadedThumbnail, ImagePipelineError>,
+    },
+    DetailBackdropBlurReady {
+        op_id: u64,
+        scope: SessionScope,
+        id: WallpaperId,
+        handle: iced::widget::image::Handle,
     },
     DetailRetryPreview,
     DetailSelectTag {
@@ -247,10 +334,6 @@ pub enum Message {
     CollectionsSelectUserCollection(u64),
     CollectionsTogglePurity(Purity),
     CollectionsItemsPageLoaded(Box<CollectionItemsResponse>),
-    CollectionsKeyFocusChecked {
-        key: GridKey,
-        input_focused: bool,
-    },
     CollectionsOpenManageHandOff,
 
     // Tag detail & listing
@@ -359,10 +442,30 @@ impl fmt::Debug for Message {
             }
             Self::SearchRatiosChanged(v) => f.debug_tuple("SearchRatiosChanged").field(v).finish(),
             Self::SearchColorsChanged(v) => f.debug_tuple("SearchColorsChanged").field(v).finish(),
+            Self::SearchOpenSimilarWallpaperHandOff(id) => f
+                .debug_tuple("SearchOpenSimilarWallpaperHandOff")
+                .field(id)
+                .finish(),
             Self::GalleryRefresh(kind) => f.debug_tuple("GalleryRefresh").field(kind).finish(),
             Self::GalleryRetry(kind) => f.debug_tuple("GalleryRetry").field(kind).finish(),
             Self::GallerySelectTile { kind, index } => f
                 .debug_struct("GallerySelectTile")
+                .field("kind", kind)
+                .field("index", index)
+                .finish(),
+            Self::GalleryOpenTile { kind, index } => f
+                .debug_struct("GalleryOpenTile")
+                .field("kind", kind)
+                .field("index", index)
+                .finish(),
+            Self::GalleryOpenQuickLook => f.write_str("GalleryOpenQuickLook"),
+            Self::GalleryHoverEnter { kind, index } => f
+                .debug_struct("GalleryHoverEnter")
+                .field("kind", kind)
+                .field("index", index)
+                .finish(),
+            Self::GalleryHoverExit { kind, index } => f
+                .debug_struct("GalleryHoverExit")
                 .field("kind", kind)
                 .field("index", index)
                 .finish(),
@@ -411,17 +514,98 @@ impl fmt::Debug for Message {
                 .field(feature)
                 .finish(),
             Self::OpenSiteGap(action) => f.debug_tuple("OpenSiteGap").field(action).finish(),
-            Self::WindowResized(size) => f.debug_tuple("WindowResized").field(size).finish(),
-            Self::RuntimeGalleryKey(key) => f.debug_tuple("RuntimeGalleryKey").field(key).finish(),
-            Self::SearchKeyFocusChecked {
-                key,
-                any_input_focused,
-            } => f
-                .debug_struct("SearchKeyFocusChecked")
-                .field("key", key)
-                .field("any_input_focused", any_input_focused)
+            Self::WindowOpened(id) => f.debug_tuple("WindowOpened").field(id).finish(),
+            Self::WindowVibrancyApplied(applied) => f
+                .debug_tuple("WindowVibrancyApplied")
+                .field(applied)
                 .finish(),
+            Self::WindowResized(size) => f.debug_tuple("WindowResized").field(size).finish(),
+            Self::WindowMaximizedChanged { id, maximized } => f
+                .debug_struct("WindowMaximizedChanged")
+                .field("id", id)
+                .field("maximized", maximized)
+                .finish(),
+            Self::WindowRescaled(id) => f.debug_tuple("WindowRescaled").field(id).finish(),
+            Self::WindowCloseRequested => f.write_str("WindowCloseRequested"),
+            Self::WindowMinimizeRequested => f.write_str("WindowMinimizeRequested"),
+            Self::WindowToggleMaximizeRequested => f.write_str("WindowToggleMaximizeRequested"),
+            Self::WindowDragStart => f.write_str("WindowDragStart"),
+            Self::WindowDragResize(dir) => f.debug_tuple("WindowDragResize").field(dir).finish(),
+            Self::TrafficLightsHover(hovered) => {
+                f.debug_tuple("TrafficLightsHover").field(hovered).finish()
+            }
+            Self::ToggleSidebar => f.write_str("ToggleSidebar"),
+            Self::ToggleInspector => f.write_str("ToggleInspector"),
+            Self::SetTileTargetWidth(w) => f.debug_tuple("SetTileTargetWidth").field(w).finish(),
+            Self::AdjustTileTargetWidth(d) => {
+                f.debug_tuple("AdjustTileTargetWidth").field(d).finish()
+            }
+            Self::ToggleTileFitMode => f.write_str("ToggleTileFitMode"),
+            Self::ToggleAlwaysShowMeta(v) => {
+                f.debug_tuple("ToggleAlwaysShowMeta").field(v).finish()
+            }
+            Self::SetUiScalePercent(p) => f.debug_tuple("SetUiScalePercent").field(p).finish(),
+            Self::AdjustUiScalePercent(d) => {
+                f.debug_tuple("AdjustUiScalePercent").field(d).finish()
+            }
+            Self::ResetUiScale => f.write_str("ResetUiScale"),
+            Self::SetBackdropMode(m) => f.debug_tuple("SetBackdropMode").field(m).finish(),
+            Self::ToggleReduceMotion(v) => f.debug_tuple("ToggleReduceMotion").field(v).finish(),
+            Self::ResetReduceMotionToSystem => f.write_str("ResetReduceMotionToSystem"),
+            Self::ToggleMacosTrafficLights(v) => {
+                f.debug_tuple("ToggleMacosTrafficLights").field(v).finish()
+            }
+            Self::CopyDiagnosticPath(p) => f.debug_tuple("CopyDiagnosticPath").field(p).finish(),
+            Self::FocusNext => f.write_str("FocusNext"),
+            Self::FocusPrevious => f.write_str("FocusPrevious"),
+            Self::FocusSearchShortcut => f.write_str("FocusSearchShortcut"),
+            Self::OpenSpotlight => f.write_str("OpenSpotlight"),
+            Self::SpotlightQueryChanged(q) => {
+                f.debug_tuple("SpotlightQueryChanged").field(q).finish()
+            }
+            Self::SpotlightInsertToken(t) => {
+                f.debug_tuple("SpotlightInsertToken").field(t).finish()
+            }
+            Self::SpotlightSubmit => f.write_str("SpotlightSubmit"),
+            Self::OpenShortcutHelp => f.write_str("OpenShortcutHelp"),
+            Self::ToggleWallhavenHub => f.write_str("ToggleWallhavenHub"),
+            Self::DismissNotice => f.write_str("DismissNotice"),
+            Self::DismissToast => f.write_str("DismissToast"),
+            Self::AnimationTick(at) => f.debug_tuple("AnimationTick").field(at).finish(),
+            Self::EscapePressed { captured } => f
+                .debug_struct("EscapePressed")
+                .field("captured", captured)
+                .finish(),
+            Self::ToggleCompactMenu => f.write_str("ToggleCompactMenu"),
+            Self::DismissOverlay => f.write_str("DismissOverlay"),
+            Self::RuntimeGalleryKey(key) => f.debug_tuple("RuntimeGalleryKey").field(key).finish(),
+            Self::GalleryFocusChecked {
+                kind,
+                key,
+                gallery_focused,
+            } => f
+                .debug_struct("GalleryFocusChecked")
+                .field("kind", kind)
+                .field("key", key)
+                .field("gallery_focused", gallery_focused)
+                .finish(),
+            Self::SearchPresetResolution(v) => {
+                f.debug_tuple("SearchPresetResolution").field(v).finish()
+            }
+            Self::SearchPresetRatio(v) => f.debug_tuple("SearchPresetRatio").field(v).finish(),
+            Self::SearchPresetColor(v) => f.debug_tuple("SearchPresetColor").field(v).finish(),
+            Self::SearchRemoveAtleast => f.write_str("SearchRemoveAtleast"),
+            Self::SearchRemoveResolution(v) => {
+                f.debug_tuple("SearchRemoveResolution").field(v).finish()
+            }
+            Self::SearchRemoveRatio(v) => f.debug_tuple("SearchRemoveRatio").field(v).finish(),
+            Self::SearchRemoveColor => f.write_str("SearchRemoveColor"),
             Self::DetailBack => f.write_str("DetailBack"),
+            Self::DetailStepPrev => f.write_str("DetailStepPrev"),
+            Self::DetailStepNext => f.write_str("DetailStepNext"),
+            Self::DetailToggleActualPixels => f.write_str("DetailToggleActualPixels"),
+            Self::DetailToggleWebTools => f.write_str("DetailToggleWebTools"),
+            Self::DetailSearchColor(c) => f.debug_tuple("DetailSearchColor").field(c).finish(),
             Self::DetailRetryMetadata => f.write_str("DetailRetryMetadata"),
             Self::DetailMetadataLoaded {
                 op_id,
@@ -430,6 +614,18 @@ impl fmt::Debug for Message {
                 result,
             } => f
                 .debug_struct("DetailMetadataLoaded")
+                .field("op_id", op_id)
+                .field("scope", scope)
+                .field("id", id)
+                .field("ok", &result.is_ok())
+                .finish(),
+            Self::InspectorMetadataLoaded {
+                op_id,
+                scope,
+                id,
+                result,
+            } => f
+                .debug_struct("InspectorMetadataLoaded")
                 .field("op_id", op_id)
                 .field("scope", scope)
                 .field("id", id)
@@ -448,6 +644,14 @@ impl fmt::Debug for Message {
                 .field("id", id)
                 .field("fallback_used", fallback_used)
                 .field("result", result)
+                .finish(),
+            Self::DetailBackdropBlurReady {
+                op_id, scope, id, ..
+            } => f
+                .debug_struct("DetailBackdropBlurReady")
+                .field("op_id", op_id)
+                .field("scope", scope)
+                .field("id", id)
                 .finish(),
             Self::DetailRetryPreview => f.write_str("DetailRetryPreview"),
             Self::DetailSelectTag { id, name } => f
@@ -538,11 +742,6 @@ impl fmt::Debug for Message {
                 .field("generation", &response.generation)
                 .field("page", &response.page)
                 .field("ok", &response.result.is_ok())
-                .finish(),
-            Self::CollectionsKeyFocusChecked { key, input_focused } => f
-                .debug_struct("CollectionsKeyFocusChecked")
-                .field("key", key)
-                .field("input_focused", input_focused)
                 .finish(),
             Self::CollectionsOpenManageHandOff => f.write_str("CollectionsOpenManageHandOff"),
             Self::TagBack => f.write_str("TagBack"),

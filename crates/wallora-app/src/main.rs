@@ -2,6 +2,7 @@
 
 mod app;
 mod cache_host;
+mod icons;
 mod message;
 mod theme;
 mod views;
@@ -15,7 +16,7 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use wallora_core::storage::AppPaths;
+use wallora_core::storage::{AppPaths, SessionStorage, SqliteStore};
 
 use crate::app::WalloraApp;
 use crate::cache_host::CacheHost;
@@ -110,16 +111,47 @@ fn main() -> iced::Result {
         }
     };
 
+    let work_area = wallora_windows::primary_work_area_size();
+    let window_bounds = wallora_windows::clamp_window_bounds(
+        crate::widgets::gallery_grid::DEFAULT_WINDOW_SIZE,
+        crate::widgets::gallery_grid::COMPACT_MIN_WINDOW_SIZE,
+        work_area,
+    );
+    let initial_size = iced::Size::new(window_bounds.initial.0, window_bounds.initial.1);
+    let min_size = iced::Size::new(window_bounds.minimum.0, window_bounds.minimum.1);
+
+    let initial_traffic_lights = SqliteStore::open(&paths.db_path())
+        .and_then(|db| db.load_local_preferences())
+        .map(|prefs| prefs.ui.macos_traffic_lights)
+        .unwrap_or(true);
+
     let boot_host = cache_host.clone();
     let result = iced::application(
-        move || WalloraApp::boot_interactive(paths.clone(), boot_host.clone()),
+        move || {
+            WalloraApp::boot_interactive_with_size(paths.clone(), boot_host.clone(), initial_size)
+        },
         WalloraApp::update,
         WalloraApp::view,
     )
     .title(WalloraApp::title)
     .theme(WalloraApp::theme)
     .subscription(WalloraApp::subscription)
-    .window_size((1280.0, 800.0))
+    .window(iced::window::Settings {
+        size: initial_size,
+        min_size: Some(min_size),
+        transparent: true,
+        decorations: !initial_traffic_lights,
+        platform_specific: iced::window::settings::PlatformSpecific {
+            undecorated_shadow: true,
+            corner_preference: iced::window::settings::platform::CornerPreference::Round,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .centered()
+    .antialiasing(true)
+    .style(WalloraApp::style)
+    .scale_factor(WalloraApp::scale_factor)
     .run();
 
     // Orderly cache shutdown: stop admissions, join writers, then release the root lock.

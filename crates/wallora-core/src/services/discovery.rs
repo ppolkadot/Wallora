@@ -350,6 +350,7 @@ pub struct DiscoveryController {
     total: Option<u64>,
     seed: Option<String>,
     status: DiscoveryStatus,
+    pending_warm_replace: bool,
 }
 
 impl DiscoveryController {
@@ -372,6 +373,7 @@ impl DiscoveryController {
             total: None,
             seed: None,
             status: DiscoveryStatus::Idle,
+            pending_warm_replace: false,
         }
     }
 
@@ -508,6 +510,7 @@ impl DiscoveryController {
         self.last_page = None;
         self.total = None;
         self.seed = None;
+        self.pending_warm_replace = false;
         self.status = DiscoveryStatus::Loading;
         self.in_flight = Some(1);
         self.page_request(1)
@@ -525,6 +528,23 @@ impl DiscoveryController {
     /// Loads (or reloads) page 1. On `Random` this discards the seed, so the listing reshuffles.
     pub fn refresh(&mut self) -> PageRequest {
         self.reload()
+    }
+
+    /// Reloads page 1 while keeping already-loaded items visible until page 1 succeeds, so a
+    /// failed refresh keeps warm results visible in the current session scope.
+    pub fn refresh_keeping_warm(&mut self) -> PageRequest {
+        if self.items.is_empty() {
+            return self.reload();
+        }
+        self.generation = self.generation.saturating_add(1);
+        self.seen.clear();
+        self.fetched_pages.clear();
+        self.last_page = None;
+        self.seed = None;
+        self.pending_warm_replace = true;
+        self.status = DiscoveryStatus::Ready;
+        self.in_flight = Some(1);
+        self.page_request(1)
     }
 
     pub fn set_view(&mut self, view: DiscoveryView) -> Option<PageRequest> {
@@ -566,6 +586,7 @@ impl DiscoveryController {
     /// another page is already in flight.
     pub fn request_page(&mut self, page: u32) -> Option<PageRequest> {
         if page == 0
+            || (page != 1 && self.pending_warm_replace)
             || self.fetched_pages.contains(&page)
             || self.in_flight.is_some()
             || self.last_page.is_some_and(|last| page > last)
@@ -655,10 +676,15 @@ impl DiscoveryController {
         self.last_page = None;
         self.total = None;
         self.seed = None;
+        self.pending_warm_replace = false;
         self.status = DiscoveryStatus::Idle;
     }
 
     fn apply_page(&mut self, page: u32, data: SearchPage) -> ApplyOutcome {
+        if self.pending_warm_replace {
+            self.items.clear();
+            self.pending_warm_replace = false;
+        }
         self.fetched_pages.insert(page);
         self.last_page = Some(data.meta.last_page);
         self.total = Some(data.meta.total);

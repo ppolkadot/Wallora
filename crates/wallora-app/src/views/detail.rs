@@ -1,7 +1,9 @@
 use std::path::Path;
 
+use iced::advanced::widget::Tree;
 use iced::widget::{
-    Space, button, column, container, image as iced_image, row, scrollable, stack, text,
+    Id, Space, button, column, container, image as iced_image, progress_bar, row, scrollable,
+    stack, text, tooltip,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length};
 use wallora_core::domain::{Category, Purity, Wallpaper, WallpaperId};
@@ -10,8 +12,18 @@ use wallora_core::services::{
     CollectionUnsupportedAction, DetailUnsupportedAction, ProfileTagUnsupportedAction,
 };
 
+use crate::icons::{Icon, icon};
 use crate::message::{DetailCopyTarget, GalleryKind, Message, Route};
-use crate::theme::{card_style, disabled_button_style, palette, pill_button_style};
+use crate::theme::{
+    FONT_MEDIUM, FONT_MONO, FONT_SEMIBOLD, apple_progress_style, badge_chip_style,
+    bento_card_style, card_style, palette, pill_button_style, primary_button_style,
+    secondary_button_style, slim_scrollable_style, status_tint_style, tooltip_style,
+};
+use crate::widgets::apple_chrome::{
+    bento_stat_tile, handoff_disclosure_row, toolbar_icon_button, toolbar_pill_button,
+};
+use crate::widgets::aurora_shader::{aurora_box, palette_colors_from_hex};
+use crate::widgets::focus::{FocusRing, ViewFrame, focusable_button, focusable_button_with_radius};
 
 const BYTES_PER_GB: u64 = 1_000_000_000;
 const BYTES_PER_MB: u64 = 1_000_000;
@@ -58,7 +70,18 @@ pub struct DetailViewState<'a> {
     pub wallpaper: Option<&'a Wallpaper>,
     pub has_full_metadata: bool,
     pub is_guest: bool,
+    pub offline_cached_visible: bool,
+    pub compact_layout: bool,
+    pub compact_height: bool,
+    pub back_focus_id: &'a Id,
+    pub save_focus_id: &'a Id,
     pub preview: DetailPreviewView<'a>,
+    pub blurred_backdrop: Option<&'a iced_image::Handle>,
+    pub actual_pixels: bool,
+    pub can_step_prev: bool,
+    pub can_step_next: bool,
+    pub web_tools_expanded: bool,
+    pub solid_fallback: bool,
     pub download: DetailDownloadView<'a>,
     pub default_filename: Option<String>,
     pub copy_feedback: Option<&'a str>,
@@ -93,7 +116,7 @@ fn purity_label(purity: Purity) -> (&'static str, Color) {
     match purity {
         Purity::Sfw => ("SFW", palette::SUCCESS),
         Purity::Sketchy => ("Sketchy", palette::WARNING),
-        Purity::Nsfw => ("NSFW", palette::DANGER),
+        Purity::Nsfw => ("NSFW", palette::ERROR_TEXT),
     }
 }
 
@@ -107,65 +130,194 @@ fn category_label(category: Category) -> &'static str {
 
 pub fn view<'a>(state: DetailViewState<'a>) -> Element<'a, Message> {
     let back_label = match state.return_to {
-        GalleryKind::Home => "Back to Home",
-        GalleryKind::Search => "Back to Search",
-        GalleryKind::Collections => "Back to Collections",
-        GalleryKind::Tag => "Back to Tag",
-        GalleryKind::Uploader => "Back to Uploader",
+        GalleryKind::Home => "Browse",
+        GalleryKind::Search => "Search",
+        GalleryKind::Collections => "Collections",
+        GalleryKind::Tag => "Tag",
+        GalleryKind::Uploader => "Uploader",
     };
 
-    let mut refresh_btn = button(
-        text(if state.metadata_loading {
-            "Refreshing..."
+    let back_btn = FocusRing::new(
+        state.back_focus_id.clone(),
+        button(
+            row![
+                icon(Icon::ChevronLeft, 13.0, palette::TEXT_PRIMARY),
+                text(back_label).size(12).font(FONT_MEDIUM),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 11])
+        .on_press(Message::DetailBack)
+        .style(secondary_button_style()),
+    )
+    .on_activate(Message::DetailBack);
+
+    let prev_btn = toolbar_icon_button(
+        Id::new("detail-prev"),
+        Icon::ChevronLeft,
+        "Previous wallpaper ([ or Left)",
+        false,
+        state.can_step_prev.then_some(Message::DetailStepPrev),
+    );
+    let next_btn = toolbar_icon_button(
+        Id::new("detail-next"),
+        Icon::ChevronRight,
+        "Next wallpaper (] or Right)",
+        false,
+        state.can_step_next.then_some(Message::DetailStepNext),
+    );
+    let actual_btn = toolbar_pill_button(
+        Id::new("detail-toggle-actual-size"),
+        if state.actual_pixels {
+            Icon::AspectFit
+        } else {
+            Icon::ActualSize
+        },
+        if state.actual_pixels { "Fit" } else { "1:1" },
+        state.actual_pixels,
+        Some(Message::DetailToggleActualPixels),
+    );
+
+    let refresh_btn = toolbar_pill_button(
+        Id::new("detail-refresh"),
+        Icon::Refresh,
+        if state.metadata_loading {
+            "Refreshing…"
         } else {
             "Refresh"
-        })
-        .size(13),
-    )
-    .padding([7, 14]);
-    if !state.metadata_loading {
-        refresh_btn = refresh_btn.on_press(Message::DetailRetryMetadata);
-    }
+        },
+        false,
+        (!state.metadata_loading).then_some(Message::DetailRetryMetadata),
+    );
 
-    let top_bar = row![
-        button(text(back_label).size(13))
-            .padding([7, 14])
-            .on_press(Message::DetailBack)
-            .style(pill_button_style(false)),
-        text(format!("Wallpaper {}", state.wallpaper_id.as_str()))
-            .size(22)
-            .color(palette::TEXT_PRIMARY),
-        refresh_btn,
-    ]
-    .spacing(14)
-    .align_y(Alignment::Center);
+    let top_bar = if state.compact_layout {
+        let busy_saving = matches!(
+            state.download,
+            DetailDownloadView::PickingLocation | DetailDownloadView::Downloading { .. }
+        );
+        let can_save = state.has_full_metadata && !busy_saving;
+        let save_label = match state.download {
+            DetailDownloadView::PickingLocation => "Choosing location…",
+            DetailDownloadView::Downloading { .. } => "Saving…",
+            _ => "Save original",
+        };
+        let mut save_btn = button(
+            row![
+                icon(
+                    Icon::Download,
+                    13.0,
+                    if can_save {
+                        palette::CANVAS
+                    } else {
+                        palette::TEXT_SECONDARY
+                    }
+                ),
+                text(save_label).size(12).font(FONT_SEMIBOLD),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 13])
+        .style(primary_button_style());
+        if can_save {
+            save_btn = save_btn.on_press(Message::DetailDownloadOriginal);
+        }
+        let save_ring = FocusRing::new(state.save_focus_id.clone(), save_btn)
+            .on_activate_maybe(can_save.then_some(Message::DetailDownloadOriginal));
 
-    let mut root = column![top_bar].spacing(14);
-
-    if let Some(err) = state.metadata_error {
-        let mut actions = row![
-            button(text("Retry").size(13))
-                .padding([6, 14])
-                .on_press(Message::DetailRetryMetadata),
+        row![
+            back_btn,
+            prev_btn,
+            next_btn,
+            save_ring,
+            text(format!("#{}", state.wallpaper_id.as_str()))
+                .size(14)
+                .font(FONT_MONO)
+                .color(palette::TEXT_PRIMARY)
+                .width(Length::Fill),
+            actual_btn,
+            refresh_btn,
         ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+    } else {
+        row![
+            back_btn,
+            prev_btn,
+            next_btn,
+            text(format!("Wallpaper #{}", state.wallpaper_id.as_str()))
+                .size(20)
+                .font(FONT_SEMIBOLD)
+                .color(palette::TEXT_PRIMARY)
+                .width(Length::Fill),
+            actual_btn,
+            refresh_btn,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+    };
+
+    let gap = if state.compact_height { 8.0 } else { 12.0 };
+    let below = |content: Element<'a, Message>| {
+        container(content).padding(iced::Padding {
+            bottom: gap,
+            ..iced::Padding::ZERO
+        })
+    };
+
+    let offline: Element<'a, Message> = if state.offline_cached_visible {
+        below(
+            container(
+                row![
+                    icon(Icon::WifiOff, 14.0, palette::WARNING),
+                    text("Offline — showing cached wallpaper details")
+                        .size(12)
+                        .font(FONT_MEDIUM)
+                        .color(palette::WARNING),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(status_tint_style(palette::WARNING))
+            .into(),
+        )
+        .into()
+    } else {
+        Space::new().into()
+    };
+
+    let error: Element<'a, Message> = if let Some(err) = state.metadata_error {
+        let mut actions = row![focusable_button(
+            Id::new("detail-metadata-retry"),
+            button(text("Retry").size(13).font(FONT_SEMIBOLD))
+                .padding([6, 14])
+                .style(primary_button_style()),
+            Some(Message::DetailRetryMetadata),
+        )]
         .spacing(10)
         .align_y(Alignment::Center);
 
         if state.is_guest && *err == ProviderError::Unauthorized {
-            actions = actions.push(
-                button(text("Open Account").size(13))
+            actions = actions.push(focusable_button(
+                Id::new("detail-metadata-open-account"),
+                button(text("Open Account").size(13).font(FONT_MEDIUM))
                     .padding([6, 14])
-                    .on_press(Message::Navigate(Route::Account)),
-            );
+                    .style(secondary_button_style()),
+                Some(Message::Navigate(Route::Account)),
+            ));
         }
 
         let err_card = container(
             column![
                 text("Could not load full wallpaper details")
-                    .size(15)
-                    .color(palette::DANGER),
+                    .size(14)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette::ERROR_TEXT),
                 text(err.user_message())
-                    .size(13)
+                    .size(12)
                     .color(palette::TEXT_SECONDARY),
                 actions,
             ]
@@ -173,45 +325,179 @@ pub fn view<'a>(state: DetailViewState<'a>) -> Element<'a, Message> {
         )
         .padding(14)
         .width(Length::Fill)
-        .style(card_style(palette::DANGER, 1.0));
+        .style(card_style(palette::ERROR_TEXT, 1.0));
 
-        if state.wallpaper.is_none() {
-            root = root.push(err_card);
-            return root.width(Length::Fill).height(Length::Fill).into();
-        }
-        root = root.push(err_card);
-    }
+        below(err_card.into()).into()
+    } else {
+        Space::new().into()
+    };
 
     let left_pane = build_preview_pane(&state);
     let right_pane = build_sidebar_pane(&state);
 
-    let body = row![
-        container(left_pane)
-            .width(Length::FillPortion(3))
+    let body: Element<'a, Message> = if state.compact_layout {
+        scrollable(
+            column![
+                container(left_pane)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(if state.compact_height {
+                        220.0
+                    } else {
+                        340.0
+                    })),
+                right_pane,
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+        )
+        .id(Id::new("detail-metadata-scroll"))
+        .style(slim_scrollable_style())
+        .height(Length::Fill)
+        .into()
+    } else {
+        row![
+            container(left_pane)
+                .width(Length::FillPortion(3))
+                .height(Length::Fill),
+            container(
+                scrollable(right_pane)
+                    .id(Id::new("detail-metadata-scroll"))
+                    .style(slim_scrollable_style())
+                    .height(Length::Fill),
+            )
+            .width(Length::Fixed(340.0))
             .height(Length::Fill),
-        container(right_pane)
-            .width(Length::FillPortion(2))
-            .height(Length::Fill),
-    ]
-    .spacing(18)
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    root.push(body)
+        ]
+        .spacing(16)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+    };
+
+    ViewFrame::reflow(
+        state.compact_layout,
+        column![
+            below(top_bar.into()),
+            offline,
+            error,
+            ViewFrame::collapsed(
+                state.metadata_error.is_some() && state.wallpaper.is_none(),
+                body
+            ),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into(),
+        reflow_widget_state,
+    )
+    .into()
+}
+
+/// Reparent the live Iced trees when the metadata viewport starts or stops
+/// enclosing the preview. Container forwards its child's tree unchanged.
+fn reflow_widget_state(root: &mut Tree, compact: bool) {
+    let (toolbar, rest) = root.children.split_first_mut().expect("detail toolbar");
+    let body = &mut rest[2].children[0];
+    let mut viewport = std::mem::replace(body, Tree::empty());
+
+    if compact {
+        // Wide: Row(Preview, Scroll(Metadata)).
+        let [preview, mut scroll]: [Tree; 2] =
+            viewport.children.try_into().expect("wide detail panes");
+        let mut metadata = scroll.children.pop().expect("wide metadata pane");
+        let save = match metadata.children[0].children.as_mut_slice() {
+            [actions, _, _] => {
+                // The first metadata card contains Row(Save, More like this).
+                let primary = &mut actions.children[0];
+                let more_like = primary.children.pop().expect("More like this action");
+                let save = std::mem::replace(primary, more_like);
+                save.children.into_iter().next().expect("Save action")
+            }
+            _ => Tree::empty(),
+        };
+        toolbar.children.insert(3, save);
+        scroll.children.push(Tree {
+            children: vec![preview, metadata],
+            ..Tree::empty()
+        });
+        *body = scroll;
+    } else {
+        // Compact: Scroll(Column(Preview, Metadata)).
+        let stack = viewport.children.pop().expect("compact detail stack");
+        let [preview, mut metadata]: [Tree; 2] =
+            stack.children.try_into().expect("compact detail panes");
+        let save = toolbar.children.remove(3);
+        if let [actions, _, _] = metadata.children[0].children.as_mut_slice() {
+            let primary = &mut actions.children[0];
+            let more_like = std::mem::replace(primary, Tree::empty());
+            primary.children = vec![save, more_like];
+        }
+        viewport.children.push(metadata);
+        body.children = vec![preview, viewport];
+    }
 }
 
 fn build_preview_pane<'a>(state: &DetailViewState<'a>) -> Element<'a, Message> {
-    let frame: Element<'a, Message> = match state.preview {
+    let stage_backdrop: Element<'a, Message> = if let Some(blur_handle) = state.blurred_backdrop {
+        stack![
+            iced_image(blur_handle.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .border_radius(14.0)
+                .content_fit(ContentFit::Cover),
+            container(Space::new().width(Length::Fill).height(Length::Fill)).style(|_| {
+                container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.03, 0.04, 0.07, 0.56))),
+                    border: Border {
+                        radius: 14.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else if let Some(wp) = state.wallpaper {
+        let colors = palette_colors_from_hex(&wp.colors);
+        stack![
+            aurora_box(colors, 14.0, 0.28, 0.1, state.solid_fallback),
+            container(Space::new().width(Length::Fill).height(Length::Fill)).style(|_| {
+                container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.03, 0.04, 0.07, 0.45))),
+                    border: Border {
+                        radius: 14.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        container(Space::new().width(Length::Fill).height(Length::Fill))
+            .style(|_| container::Style {
+                background: Some(Background::Color(palette::CANVAS)),
+                border: Border {
+                    radius: 14.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into()
+    };
+
+    let foreground: Element<'a, Message> = match state.preview {
         DetailPreviewView::Loading { fallback_used } => container(
             text(if state.metadata_loading && !state.has_full_metadata {
-                "Loading wallpaper details..."
+                "Loading wallpaper details…"
             } else if fallback_used {
-                "Loading thumbnail fallback (original exceeds preview budget)..."
+                "Loading thumbnail fallback (original exceeds preview budget)…"
             } else {
-                "Loading preview..."
+                "Loading full preview…"
             })
             .size(14)
             .color(palette::TEXT_SECONDARY),
@@ -226,38 +512,71 @@ fn build_preview_pane<'a>(state: &DetailViewState<'a>) -> Element<'a, Message> {
             stale,
             fallback_used,
         } => {
-            let img = iced_image(handle.clone())
+            let main_img: Element<'a, Message> = if state.actual_pixels
+                && let Some(wp) = state.wallpaper
+                && wp.dimension_x > 0
+                && wp.dimension_y > 0
+            {
+                scrollable(
+                    iced_image(handle.clone())
+                        .width(Length::Fixed(wp.dimension_x as f32))
+                        .height(Length::Fixed(wp.dimension_y as f32))
+                        .content_fit(ContentFit::Fill),
+                )
+                .id(Id::new("detail-preview-scroll"))
+                .direction(scrollable::Direction::Both {
+                    vertical: Default::default(),
+                    horizontal: Default::default(),
+                })
+                .style(slim_scrollable_style())
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .content_fit(ContentFit::Contain);
-            if stale || fallback_used {
+                .into()
+            } else {
+                iced_image(handle.clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(ContentFit::Contain)
+                    .into()
+            };
+
+            if stale || fallback_used || state.actual_pixels {
                 let mut badges = column![].spacing(6);
                 if stale {
-                    badges = badges.push(badge_chip("Offline (stale)", palette::WARNING));
+                    badges = badges.push(badge_chip("Cached", palette::WARNING));
                 }
                 if fallback_used {
                     badges = badges.push(badge_chip(
-                        "Showing thumbnail fallback (original exceeds preview budget)",
+                        "Thumbnail fallback (original exceeds preview budget)",
                         palette::ACCENT,
                     ));
                 }
-                stack![img, container(badges).padding(10)]
+                if state.actual_pixels {
+                    badges = badges.push(badge_chip("1:1 Actual Pixels", palette::SUCCESS));
+                }
+                stack![main_img, container(badges).padding(12)]
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()
             } else {
-                img.into()
+                main_img
             }
         }
         DetailPreviewView::Failed { message } => container(
             column![
+                icon(Icon::WifiOff, 24.0, palette::ERROR_TEXT),
                 text("Preview could not be loaded")
                     .size(15)
-                    .color(palette::DANGER),
-                text(message).size(13).color(palette::TEXT_SECONDARY),
-                button(text("Retry preview").size(13))
-                    .padding([7, 14])
-                    .on_press(Message::DetailRetryPreview),
+                    .font(FONT_SEMIBOLD)
+                    .color(palette::ERROR_TEXT),
+                text(message).size(12).color(palette::TEXT_SECONDARY),
+                focusable_button(
+                    Id::new("detail-preview-retry"),
+                    button(text("Retry preview").size(13).font(FONT_MEDIUM))
+                        .padding([7, 14])
+                        .style(secondary_button_style()),
+                    Some(Message::DetailRetryPreview),
+                ),
             ]
             .spacing(10)
             .align_x(Alignment::Center),
@@ -270,54 +589,81 @@ fn build_preview_pane<'a>(state: &DetailViewState<'a>) -> Element<'a, Message> {
         .into(),
     };
 
-    let preview_box = container(frame)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(8)
-        .style(|_| container::Style {
-            background: Some(Background::Color(palette::CANVAS)),
-            border: Border {
-                radius: 8.0.into(),
-                width: 1.0,
-                color: palette::MUTED,
-            },
-            ..Default::default()
-        });
+    let stage = container(
+        stack![stage_backdrop, container(foreground).padding(10)]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(|_| container::Style {
+        border: Border {
+            radius: 14.0.into(),
+            width: 1.0,
+            color: palette::BORDER_SUBTLE,
+        },
+        ..Default::default()
+    });
 
-    let mut pane = column![preview_box].spacing(10).height(Length::Fill);
+    let mut pane = column![stage].spacing(10).height(Length::Fill);
 
     if let Some(wallpaper) = state.wallpaper
         && !wallpaper.colors.is_empty()
     {
-        let mut swatches = row![text("Colors:").size(12).color(palette::TEXT_SECONDARY)]
-            .spacing(8)
-            .align_y(Alignment::Center);
-        for hex in &wallpaper.colors {
+        let mut swatches = row![
+            text("Color Studio")
+                .size(12)
+                .font(FONT_SEMIBOLD)
+                .color(palette::TEXT_SECONDARY)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        for (idx, hex) in wallpaper.colors.iter().enumerate() {
             let swatch_color = parse_hex_color(hex).unwrap_or(palette::MUTED);
+            let normalized = hex.trim().trim_start_matches('#').to_string();
             let box_el =
                 container(Space::new().width(16).height(16)).style(move |_| container::Style {
                     background: Some(Background::Color(swatch_color)),
                     border: Border {
-                        radius: 4.0.into(),
+                        radius: 5.0.into(),
                         width: 1.0,
-                        color: palette::MUTED,
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.28),
                     },
                     ..Default::default()
                 });
+            let chip = focusable_button_with_radius(
+                Id::from(format!("detail-color-{idx}")),
+                button(
+                    row![
+                        box_el,
+                        text(hex.as_str())
+                            .size(11)
+                            .font(FONT_MONO)
+                            .color(palette::TEXT_SECONDARY),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 8])
+                .style(pill_button_style(false)),
+                Some(Message::DetailSearchColor(normalized)),
+                8.0,
+            );
             swatches = swatches.push(
-                row![
-                    box_el,
-                    text(hex.as_str()).size(12).color(palette::TEXT_SECONDARY)
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
+                tooltip(
+                    chip,
+                    text("Search wallpapers matching this color").size(11),
+                    tooltip::Position::Top,
+                )
+                .style(tooltip_style()),
             );
         }
         pane = pane.push(
             container(swatches.wrap().vertical_spacing(6))
                 .padding([8, 12])
                 .width(Length::Fill)
-                .style(card_style(palette::MUTED, 1.0)),
+                .style(bento_card_style()),
         );
     }
 
@@ -325,46 +671,44 @@ fn build_preview_pane<'a>(state: &DetailViewState<'a>) -> Element<'a, Message> {
 }
 
 fn badge_chip<'a>(label: &'a str, border_color: Color) -> Element<'a, Message> {
-    container(text(label).size(11).color(border_color))
-        .padding([4, 8])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(Color {
-                a: 0.88,
-                ..palette::CANVAS
-            })),
-            border: Border {
-                radius: 4.0.into(),
-                width: 1.0,
-                color: border_color,
-            },
-            ..Default::default()
-        })
+    container(text(label).size(11).font(FONT_MEDIUM).color(border_color))
+        .padding([4, 9])
+        .style(badge_chip_style(border_color))
         .into()
 }
 
 fn build_sidebar_pane<'a>(state: &DetailViewState<'a>) -> Element<'a, Message> {
-    let mut cards = column![].spacing(12).width(Length::Fill);
-
-    if let Some(wallpaper) = state.wallpaper {
-        cards = cards.push(build_actions_card(state, wallpaper));
-        cards = cards.push(build_metadata_card(wallpaper));
-        cards = cards.push(build_tags_card(state, wallpaper));
+    let summary: Element<'_, Message> = if let Some(wallpaper) = state.wallpaper {
+        column![
+            build_actions_card(state, wallpaper),
+            build_metadata_card(wallpaper),
+            build_tags_card(state, wallpaper),
+        ]
+        .spacing(12)
+        .into()
     } else if state.metadata_loading {
-        cards = cards.push(
-            container(
-                text("Loading metadata...")
-                    .size(14)
-                    .color(palette::TEXT_SECONDARY),
-            )
-            .padding(16)
-            .width(Length::Fill)
-            .style(card_style(palette::MUTED, 1.0)),
-        );
-    }
+        container(
+            text("Loading wallpaper details?")
+                .size(13)
+                .color(palette::TEXT_SECONDARY),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(bento_card_style())
+        .into()
+    } else {
+        Space::new().into()
+    };
+    let gap = if state.wallpaper.is_some() || state.metadata_loading {
+        12.0
+    } else {
+        0.0
+    };
 
-    cards = cards.push(build_handoffs_card());
-
-    scrollable(cards).height(Length::Fill).into()
+    column![summary, build_handoffs_card(state.web_tools_expanded)]
+        .spacing(gap)
+        .width(Length::Fill)
+        .into()
 }
 
 fn build_actions_card<'a>(
@@ -378,40 +722,71 @@ fn build_actions_card<'a>(
     let can_download = state.has_full_metadata && !busy_downloading;
 
     let mut download_btn = button(
-        text(match state.download {
-            DetailDownloadView::PickingLocation => "Choosing location...",
-            DetailDownloadView::Downloading { .. } => "Downloading...",
-            _ => "Download original",
-        })
-        .size(13),
+        row![
+            icon(
+                Icon::Download,
+                13.0,
+                if can_download {
+                    palette::CANVAS
+                } else {
+                    palette::TEXT_SECONDARY
+                }
+            ),
+            text(match state.download {
+                DetailDownloadView::PickingLocation => "Choosing location…",
+                DetailDownloadView::Downloading { .. } => "Saving…",
+                _ => "Save original",
+            })
+            .size(13)
+            .font(FONT_SEMIBOLD),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
     )
     .padding([8, 14])
-    .style(pill_button_style(can_download));
+    .style(primary_button_style());
     if can_download {
         download_btn = download_btn.on_press(Message::DetailDownloadOriginal);
     }
 
-    let more_like_btn = button(text("More like this (like:)").size(13))
-        .padding([8, 14])
-        .on_press(Message::DetailMoreLikeThis(wallpaper.id.clone()))
-        .style(pill_button_style(false));
+    let more_like_btn = focusable_button_with_radius(
+        Id::new("detail-more-like-this"),
+        button(
+            row![
+                icon(Icon::Sparkles, 12.0, palette::TEXT_PRIMARY),
+                text("More like this").size(12).font(FONT_MEDIUM),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .style(secondary_button_style()),
+        Some(Message::DetailMoreLikeThis(wallpaper.id.clone())),
+        9.0,
+    );
 
-    let primary_actions = row![download_btn, more_like_btn]
+    let primary_actions: Element<'a, Message> = if state.compact_layout {
+        more_like_btn
+    } else {
+        row![
+            FocusRing::new(state.save_focus_id.clone(), download_btn)
+                .on_activate_maybe(can_download.then_some(Message::DetailDownloadOriginal)),
+            more_like_btn,
+        ]
         .spacing(8)
         .wrap()
-        .vertical_spacing(8);
+        .vertical_spacing(8)
+        .into()
+    };
 
-    let mut col = column![
-        text("Actions").size(16).color(palette::TEXT_PRIMARY),
-        primary_actions,
-    ]
-    .spacing(10);
+    let mut col = column![primary_actions].spacing(10);
 
     if let Some(default_name) = &state.default_filename {
         col = col.push(
-            text(format!("Default filename: {default_name}"))
-                .size(12)
-                .color(palette::MUTED),
+            text(format!("Filename: {default_name}"))
+                .size(11)
+                .font(FONT_MONO)
+                .color(palette::TEXT_SECONDARY),
         );
     }
 
@@ -419,7 +794,7 @@ fn build_actions_card<'a>(
         DetailDownloadView::Idle => {}
         DetailDownloadView::PickingLocation => {
             col = col.push(
-                text("Waiting for native save dialog...")
+                text("Waiting for native save dialog…")
                     .size(12)
                     .color(palette::TEXT_SECONDARY),
             );
@@ -429,28 +804,48 @@ fn build_actions_card<'a>(
             bytes_written,
             total_bytes,
         } => {
-            let progress_text = match total_bytes {
-                Some(total) if total > 0 => format!(
-                    "Downloading to {}: {} / {}",
-                    target.display(),
-                    format_file_size(bytes_written),
-                    format_file_size(total)
+            let (progress_text, ratio) = match total_bytes {
+                Some(total) if total > 0 => (
+                    format!(
+                        "Saving to {}: {} / {}",
+                        target.display(),
+                        format_file_size(bytes_written),
+                        format_file_size(total)
+                    ),
+                    (bytes_written as f32 / total as f32).clamp(0.0, 1.0),
                 ),
-                _ => format!(
-                    "Downloading to {}: {}",
-                    target.display(),
-                    format_file_size(bytes_written)
+                _ => (
+                    format!(
+                        "Saving to {}: {}",
+                        target.display(),
+                        format_file_size(bytes_written)
+                    ),
+                    0.35,
                 ),
             };
             col = col.push(
-                row![
-                    text(progress_text).size(12).color(palette::TEXT_SECONDARY),
-                    button(text("Cancel").size(12))
-                        .padding([4, 10])
-                        .on_press(Message::DetailCancelDownload),
+                column![
+                    progress_bar(0.0..=1.0, ratio)
+                        .girth(6.0)
+                        .style(apple_progress_style()),
+                    row![
+                        text(progress_text)
+                            .size(11)
+                            .font(FONT_MONO)
+                            .color(palette::TEXT_SECONDARY)
+                            .width(Length::Fill),
+                        focusable_button(
+                            Id::new("detail-cancel-download"),
+                            button(text("Cancel").size(11).font(FONT_MEDIUM))
+                                .padding([4, 10])
+                                .style(secondary_button_style()),
+                            Some(Message::DetailCancelDownload),
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
                 ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+                .spacing(6),
             );
         }
         DetailDownloadView::Saved {
@@ -460,7 +855,7 @@ fn build_actions_card<'a>(
         } => {
             let msg = if collision_renamed {
                 format!(
-                    "Saved {} to {} (renamed to avoid overwriting an existing file)",
+                    "Saved {} to {} (renamed to avoid overwrite)",
                     format_file_size(bytes_written),
                     path.display()
                 )
@@ -471,14 +866,22 @@ fn build_actions_card<'a>(
                     path.display()
                 )
             };
-            col = col.push(text(msg).size(12).color(palette::SUCCESS));
+            col = col.push(
+                row![
+                    icon(Icon::Check, 13.0, palette::SUCCESS),
+                    text(msg).size(12).color(palette::SUCCESS),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
         }
         DetailDownloadView::Failed { message, part_path } => {
-            col = col.push(text(message).size(12).color(palette::DANGER));
+            col = col.push(text(message).size(12).color(palette::ERROR_TEXT));
             if let Some(part) = part_path {
                 col = col.push(
                     text(format!("Partial file kept at: {}", part.display()))
                         .size(11)
+                        .font(FONT_MONO)
                         .color(palette::TEXT_SECONDARY),
                 );
             }
@@ -486,65 +889,83 @@ fn build_actions_card<'a>(
     }
 
     let mut copy_row = row![
-        button(text("Copy Page URL").size(12))
-            .padding([6, 12])
-            .on_press(Message::DetailCopyLink {
+        focusable_button_with_radius(
+            Id::new("detail-copy-page"),
+            button(
+                row![
+                    icon(Icon::Copy, 11.0, palette::TEXT_PRIMARY),
+                    text("Copy Page").size(11).font(FONT_MEDIUM),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 10])
+            .style(pill_button_style(false)),
+            Some(Message::DetailCopyLink {
                 target: DetailCopyTarget::Page,
                 url: wallpaper.url.clone(),
-            })
+            }),
+            8.0,
+        ),
+        focusable_button_with_radius(
+            Id::new("detail-copy-original"),
+            button(
+                row![
+                    icon(Icon::Copy, 11.0, palette::TEXT_PRIMARY),
+                    text("Copy Direct").size(11).font(FONT_MEDIUM),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 10])
             .style(pill_button_style(false)),
-        button(text("Copy Original URL").size(12))
-            .padding([6, 12])
-            .on_press(Message::DetailCopyLink {
+            Some(Message::DetailCopyLink {
                 target: DetailCopyTarget::Original,
                 url: wallpaper.path.clone(),
-            })
-            .style(pill_button_style(false)),
+            }),
+            8.0,
+        ),
     ]
-    .spacing(8);
+    .spacing(6);
 
     if let Some(short) = wallpaper.short_url.as_deref().filter(|s| !s.is_empty()) {
-        copy_row = copy_row.push(
-            button(text("Copy Short URL").size(12))
-                .padding([6, 12])
-                .on_press(Message::DetailCopyLink {
-                    target: DetailCopyTarget::Short,
-                    url: short.to_string(),
-                })
-                .style(pill_button_style(false)),
-        );
+        copy_row = copy_row.push(focusable_button_with_radius(
+            Id::new("detail-copy-short"),
+            button(
+                row![
+                    icon(Icon::Copy, 11.0, palette::TEXT_PRIMARY),
+                    text("Copy Short").size(11).font(FONT_MEDIUM),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 10])
+            .style(pill_button_style(false)),
+            Some(Message::DetailCopyLink {
+                target: DetailCopyTarget::Short,
+                url: short.to_string(),
+            }),
+            8.0,
+        ));
     }
 
-    col = col.push(copy_row.wrap().vertical_spacing(8));
+    col = col.push(copy_row.wrap().vertical_spacing(6));
     if let Some(feedback) = state.copy_feedback {
         col = col.push(text(feedback).size(12).color(palette::SUCCESS));
     }
 
-    col = col.push(
-        column![
-            row![
-                button(text("Favorite / Unfavorite (API read-only)").size(12))
-                    .padding([6, 12])
-                    .style(disabled_button_style()),
-                button(text(CollectionUnsupportedAction::FavoriteToggle.label()).size(12))
-                    .padding([6, 12])
-                    .on_press(Message::DetailOpenFavoriteHandOff)
-                    .style(pill_button_style(false)),
-            ]
-            .spacing(8)
-            .wrap()
-            .vertical_spacing(6),
-            text(CollectionUnsupportedAction::FavoriteToggle.explanation())
-                .size(11)
-                .color(palette::TEXT_SECONDARY),
-        ]
-        .spacing(6),
-    );
+    col = col.push(handoff_disclosure_row(
+        Id::new("detail-favorite-handoff"),
+        "Favorites (web only)",
+        CollectionUnsupportedAction::FavoriteToggle.explanation(),
+        CollectionUnsupportedAction::FavoriteToggle.label(),
+        Message::DetailOpenFavoriteHandOff,
+    ));
 
     container(col)
         .padding(14)
         .width(Length::Fill)
-        .style(card_style(palette::MUTED, 1.0))
+        .style(bento_card_style())
         .into()
 }
 
@@ -553,25 +974,33 @@ fn build_metadata_card<'a>(wallpaper: &'a Wallpaper) -> Element<'a, Message> {
     let uploader_row: Element<'a, Message> = match &wallpaper.uploader {
         Some(uploader) => {
             let mut r = row![
-                text("Uploader:").size(13).color(palette::TEXT_SECONDARY),
-                button(text(format!("@{}", uploader.username)).size(12))
+                text("Uploader").size(12).color(palette::TEXT_SECONDARY),
+                focusable_button_with_radius(
+                    Id::new("detail-uploader"),
+                    button(
+                        text(format!("@{}", uploader.username))
+                            .size(12)
+                            .font(FONT_MEDIUM),
+                    )
                     .padding([3, 8])
-                    .on_press(Message::DetailSelectUploader(uploader.username.clone()))
                     .style(pill_button_style(false)),
+                    Some(Message::DetailSelectUploader(uploader.username.clone())),
+                    7.0,
+                ),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
             if !uploader.group.is_empty() {
                 r = r.push(
                     text(format!("({})", uploader.group))
-                        .size(12)
+                        .size(11)
                         .color(palette::TEXT_SECONDARY),
                 );
             }
             r.wrap().vertical_spacing(4).into()
         }
         None => text("Uploader: Unknown")
-            .size(13)
+            .size(12)
             .color(palette::TEXT_SECONDARY)
             .into(),
     };
@@ -581,59 +1010,74 @@ fn build_metadata_card<'a>(wallpaper: &'a Wallpaper) -> Element<'a, Message> {
         wallpaper.source.clone()
     };
 
-    let dims_line = if wallpaper.ratio.is_empty() {
-        format!("{}x{}", wallpaper.dimension_x, wallpaper.dimension_y)
+    let dims_value = if wallpaper.ratio.is_empty() {
+        format!("{}×{}", wallpaper.dimension_x, wallpaper.dimension_y)
     } else {
         format!(
-            "{}x{} (ratio {})",
+            "{}×{} · {}",
             wallpaper.dimension_x, wallpaper.dimension_y, wallpaper.ratio
         )
     };
+    let short_ext = wallpaper
+        .file_type
+        .split('/')
+        .next_back()
+        .unwrap_or(&wallpaper.file_type)
+        .to_ascii_uppercase();
+    let file_value = format!("{} · {}", format_file_size(wallpaper.file_size), short_ext);
+
+    let bento_stats = column![
+        row![
+            bento_stat_tile("Resolution", dims_value, true),
+            bento_stat_tile("File", file_value, true),
+        ]
+        .spacing(8),
+        row![
+            bento_stat_tile("Views", wallpaper.views.to_string(), true),
+            bento_stat_tile("Favorites", wallpaper.favorites.to_string(), true),
+        ]
+        .spacing(8),
+    ]
+    .spacing(8);
 
     container(
         column![
-            text("Details").size(16).color(palette::TEXT_PRIMARY),
             row![
-                text("Purity:").size(13).color(palette::TEXT_SECONDARY),
-                text(purity_text).size(13).color(purity_color),
-                text(format!(
-                    "•  Category: {}",
-                    category_label(wallpaper.category)
-                ))
-                .size(13)
-                .color(palette::TEXT_SECONDARY),
+                text("Details")
+                    .size(14)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette::TEXT_PRIMARY)
+                    .width(Length::Fill),
+                container(
+                    text(purity_text)
+                        .size(11)
+                        .font(FONT_SEMIBOLD)
+                        .color(purity_color)
+                )
+                .padding([2, 8])
+                .style(badge_chip_style(purity_color)),
+                text(category_label(wallpaper.category))
+                    .size(12)
+                    .font(FONT_MEDIUM)
+                    .color(palette::TEXT_SECONDARY),
             ]
-            .spacing(6)
+            .spacing(8)
             .align_y(Alignment::Center),
-            text(format!("Dimensions: {dims_line}"))
-                .size(13)
-                .color(palette::TEXT_SECONDARY),
-            text(format!(
-                "File: {} ({})",
-                format_file_size(wallpaper.file_size),
-                wallpaper.file_type
-            ))
-            .size(13)
-            .color(palette::TEXT_SECONDARY),
-            text(format!(
-                "Stats: {} views  •  {} favorites",
-                wallpaper.views, wallpaper.favorites
-            ))
-            .size(13)
-            .color(palette::TEXT_SECONDARY),
-            text(format!("Created: {}", wallpaper.created_at))
-                .size(13)
+            bento_stats,
+            text(format!("Created {}", wallpaper.created_at))
+                .size(12)
+                .font(FONT_MONO)
                 .color(palette::TEXT_SECONDARY),
             uploader_row,
             text(format!("Source: {source_line}"))
-                .size(13)
+                .size(12)
                 .color(palette::TEXT_SECONDARY),
         ]
-        .spacing(6),
+        .spacing(8),
     )
     .padding(14)
     .width(Length::Fill)
-    .style(card_style(palette::MUTED, 1.0))
+    .style(bento_card_style())
     .into()
 }
 
@@ -641,86 +1085,103 @@ fn build_tags_card<'a>(
     state: &DetailViewState<'a>,
     wallpaper: &'a Wallpaper,
 ) -> Element<'a, Message> {
-    let mut col = column![text("Tags").size(16).color(palette::TEXT_PRIMARY)].spacing(8);
+    let mut col = column![
+        text("Tags")
+            .size(14)
+            .font(FONT_SEMIBOLD)
+            .color(palette::TEXT_PRIMARY)
+    ]
+    .spacing(8);
 
     if wallpaper.tags.is_empty() {
         let msg = if state.metadata_loading && !state.has_full_metadata {
-            "Loading tags..."
+            "Loading tags…"
         } else {
             "No tags listed."
         };
-        col = col.push(text(msg).size(13).color(palette::MUTED));
+        col = col.push(text(msg).size(12).color(palette::TEXT_SECONDARY));
     } else {
         let tags_row = wallpaper
             .tags
             .iter()
             .fold(row![].spacing(6), |r, tag| {
-                r.push(
-                    button(text(tag.name.as_str()).size(12))
-                        .padding([4, 10])
-                        .on_press(Message::DetailSelectTag {
-                            id: tag.id,
-                            name: tag.name.clone(),
-                        })
-                        .style(pill_button_style(false)),
-                )
+                r.push(focusable_button_with_radius(
+                    Id::from(format!("detail-tag-{}", tag.id)),
+                    button(
+                        text(format!("#{}", tag.name.as_str()))
+                            .size(11)
+                            .font(FONT_MEDIUM),
+                    )
+                    .padding([4, 9])
+                    .style(pill_button_style(false)),
+                    Some(Message::DetailSelectTag {
+                        id: tag.id,
+                        name: tag.name.clone(),
+                    }),
+                    8.0,
+                ))
             })
             .wrap()
             .vertical_spacing(6);
         col = col.push(tags_row);
     }
 
-    col = col.push(
-        column![
-            row![
-                button(text("Edit / moderate tags (API read-only)").size(12))
-                    .padding([6, 12])
-                    .style(disabled_button_style()),
-                button(text(ProfileTagUnsupportedAction::TagModeration.label()).size(12))
-                    .padding([6, 12])
-                    .on_press(Message::DetailOpenTagModerationHandOff)
-                    .style(pill_button_style(false)),
-            ]
-            .spacing(8)
-            .wrap()
-            .vertical_spacing(6),
-            text(ProfileTagUnsupportedAction::TagModeration.explanation())
-                .size(11)
-                .color(palette::TEXT_SECONDARY),
-        ]
-        .spacing(6),
-    );
+    col = col.push(handoff_disclosure_row(
+        Id::new("detail-tag-moderation-handoff"),
+        "Tag moderation (web only)",
+        ProfileTagUnsupportedAction::TagModeration.explanation(),
+        ProfileTagUnsupportedAction::TagModeration.label(),
+        Message::DetailOpenTagModerationHandOff,
+    ));
 
     container(col)
         .padding(14)
         .width(Length::Fill)
-        .style(card_style(palette::MUTED, 1.0))
+        .style(bento_card_style())
         .into()
 }
 
-fn build_handoffs_card<'a>() -> Element<'a, Message> {
-    let mut col = column![text("Website tools").size(16).color(palette::TEXT_PRIMARY)].spacing(10);
+fn build_handoffs_card<'a>(expanded: bool) -> Element<'a, Message> {
+    let mut col = column![
+        row![
+            text("Continue on wallhaven.cc")
+                .size(14)
+                .font(FONT_SEMIBOLD)
+                .color(palette::TEXT_PRIMARY)
+                .width(Length::Fill),
+            toolbar_pill_button(
+                Id::new("detail-web-tools-toggle"),
+                Icon::ExternalLink,
+                if expanded { "Hide" } else { "Show" },
+                expanded,
+                Some(Message::DetailToggleWebTools),
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(10);
 
-    for action in DetailUnsupportedAction::ALL {
-        col = col.push(
-            column![
-                text(action.title()).size(13).color(palette::TEXT_PRIMARY),
-                text(action.explanation())
-                    .size(12)
-                    .color(palette::TEXT_SECONDARY),
-                button(text(action.label()).size(12))
-                    .padding([5, 12])
-                    .on_press(Message::DetailOpenHandOff(action))
-                    .style(pill_button_style(false)),
-            ]
-            .spacing(4),
-        );
+    if expanded {
+        for action in DetailUnsupportedAction::ALL {
+            let focus_id = match action {
+                DetailUnsupportedAction::CropAndScale => Id::new("detail-handoff-crop"),
+                DetailUnsupportedAction::ImageSimilar => Id::new("detail-handoff-similar"),
+            };
+            col = col.push(handoff_disclosure_row(
+                focus_id,
+                action.title(),
+                action.explanation(),
+                action.label(),
+                Message::DetailOpenHandOff(action),
+            ));
+        }
     }
 
     container(col)
         .padding(14)
         .width(Length::Fill)
-        .style(card_style(palette::MUTED, 1.0))
+        .style(bento_card_style())
         .into()
 }
 

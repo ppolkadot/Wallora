@@ -1,54 +1,76 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use iced::futures::SinkExt;
 use iced::task::Handle;
 use iced::widget::operation::{self, AbsoluteOffset};
-use iced::widget::{Id, button, column, container, image as iced_image, row, text};
-use iced::{Alignment, Background, Border, Element, Length, Size, Subscription, Task, Theme};
+use iced::widget::{
+    Id, Space, button, column, container, image as iced_image, mouse_area, row, rule, scrollable,
+    text,
+};
+use iced::{
+    Alignment, Animation, Background, Color, Element, Length, Size, Subscription, Task, Theme,
+};
 use wallora_core::domain::{
-    BrowseDefaults, CacheCapError, Category, CredentialStore, DEFAULT_CACHE_CAP_BYTES,
-    HARD_MAX_CACHE_CAP_BYTES, ProxyConfig, Purity, PurityMask, QueryToken, SearchTerms,
-    SecretString, SessionKind, SessionScope, Sorting, Thumbs, TopRange, WALLHAVEN_SETTINGS_URL,
-    Wallpaper, WallpaperId, validate_username,
+    BackdropMode, BrowseDefaults, CacheCapError, Category, CredentialStore,
+    DEFAULT_CACHE_CAP_BYTES, HARD_MAX_CACHE_CAP_BYTES, MAX_TILE_TARGET_WIDTH_PX,
+    MAX_UI_SCALE_PERCENT, MIN_TILE_TARGET_WIDTH_PX, MIN_UI_SCALE_PERCENT, ProxyConfig, Purity,
+    PurityMask, QueryToken, SearchTerms, SecretString, SessionKind, SessionScope, Sorting, Thumbs,
+    TopRange, UiPreferences, WALLHAVEN_SETTINGS_URL, Wallpaper, WallpaperId, validate_username,
 };
 use wallora_core::provider::client::PREVIEW_BYTE_LIMIT;
 use wallora_core::provider::{Provider, ProviderError, WallhavenClient, WallhavenClientConfig};
 use wallora_core::services::cache::{
-    CacheConfig, CacheError, CacheStats, CacheStore, CancelToken, NoopSessionCacheSink,
-    SessionCacheSink,
+    CacheConfig, CacheConnectivity, CacheError, CacheStats, CacheStore, CancelToken,
+    NoopSessionCacheSink, SessionCacheSink,
 };
 use wallora_core::services::{
     ApplyOutcome, CollectionItemsRequest, CollectionListOutcome, CollectionListRequest,
-    CollectionUnsupportedAction, CollectionsController, DiscoveryController, DiscoveryFilters,
-    DiscoveryStatus, DiscoveryView, DownloadError, DownloadRequest, FilePublisher, ImageGuard,
-    ImageGuardError, ImagePipeline, ImagePipelineError, ImageRequest, NoticeLevel,
-    OriginalDownloader, PREVIEW_MAX_PIXELS, PREVIEW_MAX_SIDE, PageRequest,
-    ProfileTagUnsupportedAction, ScopedResponse, SessionManager, SessionNotice,
-    SignInCommitOutcome, SignInError, TagLoadRequests, TagMetadataOutcome, TagMetadataRequest,
-    TagMetadataStatus, TagPageController, UploaderController, fetch_account_refresh,
-    fetch_collection_items, fetch_page, fetch_tag_metadata, fetch_user_collections, load_uncached,
-    probe_sign_in, selectable_purity,
+    CollectionUnsupportedAction, CollectionsController, DetailUnsupportedAction,
+    DiscoveryController, DiscoveryFilters, DiscoveryStatus, DiscoveryView, DownloadError,
+    DownloadRequest, FilePublisher, ImageGuard, ImageGuardError, ImagePipeline, ImagePipelineError,
+    ImageRequest, ImageSource, NoticeLevel, OriginalDownloader, PREVIEW_MAX_PIXELS,
+    PREVIEW_MAX_SIDE, PageRequest, ProfileTagUnsupportedAction, ScopedResponse, SessionManager,
+    SessionNotice, SignInCommitOutcome, SignInError, SiteGapAction, TagLoadRequests,
+    TagMetadataOutcome, TagMetadataRequest, TagMetadataStatus, TagPageController,
+    UnsupportedFeature, UploaderController, fetch_account_refresh, fetch_collection_items,
+    fetch_page, fetch_tag_metadata, fetch_user_collections, load_uncached, probe_sign_in,
+    selectable_purity,
 };
 use wallora_core::storage::{AppPaths, SessionStorage, SqliteStore, StorageError};
 use wallora_core::util::default_download_filename;
 use wallora_windows::{WindowsCredentialStore, WindowsFilePublisher};
 
 use crate::cache_host::CacheHost;
+use crate::icons::{Icon, icon};
 use crate::message::{GalleryKind, Message, ProxyModeChoice, Route};
-use crate::theme::{palette, surface_color, wallora_theme};
+use crate::theme::{
+    FONT_MEDIUM, FONT_REGULAR, FONT_SEMIBOLD, SurfaceAppearance, canvas_backdrop_style,
+    floating_sheet_style, palette, pill_button_style, secondary_button_style, sidebar_style,
+    subtle_rule_style, toolbar_style, wallora_theme,
+};
 use crate::views;
 use crate::views::collections::COLLECTIONS_SIDEBAR_WIDTH;
 use crate::views::detail::{DetailDownloadView, DetailPreviewView, DetailViewState};
 use crate::views::search::{
-    SearchInputIds, format_ratios, format_resolutions, parse_atleast_input, parse_color_input,
-    parse_ratios_input, parse_resolutions_input,
+    SearchFiltersDraft, SearchInputIds, format_ratios, format_resolutions, parse_atleast_input,
+    parse_color_input, parse_ratios_input, parse_resolutions_input,
 };
 use crate::views::settings::{
     describe_cache_cap_error, format_cap_gb, format_size, parse_cache_cap_gb,
 };
-use crate::widgets::gallery_grid::{GridKey, GridMetrics};
+use crate::widgets::apple_chrome::{
+    CAPTION_TARGET_SIZE, HudLevel, apple_spring_easing, dynamic_island_hud, handoff_disclosure_row,
+    sidebar_nav_item, toolbar_icon_button, toolbar_pill_button, traffic_lights, window_drag_bar,
+    window_resize_handles, zoom_slider_pill,
+};
+use crate::widgets::focus::{ViewFrame, focusable_button, focusable_button_with_radius};
+use crate::widgets::gallery_grid::{
+    GridKey, GridMetrics, LayoutMetrics, SIDEBAR_WIDTH, ShellBreakpoint,
+};
+use crate::widgets::spotlight::{SpotlightViewState, shortcut_help_overlay, spotlight_overlay};
 use crate::widgets::thumbnail::{LoadedThumbnail, ThumbnailViewState, select_thumbnail_url};
 
 const MAX_RESIDENT_THUMBNAILS: usize = 256;
@@ -95,10 +117,12 @@ impl ThumbnailLoader {
         let (width, height) = loaded.image.dimensions();
         let rgba = loaded.image.rgba().to_vec();
         let stale = loaded.stale;
+        let source = loaded.source;
         drop(loaded);
         Ok(LoadedThumbnail {
             handle: iced_image::Handle::from_rgba(width, height, rgba),
             stale,
+            source,
         })
     }
 }
@@ -331,17 +355,71 @@ fn sync_gallery_visible_thumbnails(
     Task::batch(tasks)
 }
 
-fn apply_thumbnail_loaded(
-    current_scope: &SessionScope,
-    target_generation: u64,
+enum ThumbnailApplyEffect {
+    Ignored,
+    Loaded(ImageSource),
+    CancelledOrScopeChanged,
+    Failed(ImagePipelineError),
+}
+
+fn mark_thumbnails_stale(thumbnails: &mut HashMap<WallpaperId, ThumbnailEntry>, offline: bool) {
+    for entry in thumbnails.values_mut() {
+        if let ThumbnailEntry::Loaded { stale, .. } = entry {
+            *stale = offline;
+        }
+    }
+}
+
+fn cancel_in_flight_for_warm_refresh(
+    page_in_flight: &mut Option<InFlightPage>,
+    thumbnails: &mut HashMap<WallpaperId, ThumbnailEntry>,
+) {
+    if let Some(op) = page_in_flight.take() {
+        op.handle.abort();
+    }
+    abort_in_flight_thumbnails(thumbnails);
+}
+
+fn prune_thumbnails_to_items(
+    thumbnails: &mut HashMap<WallpaperId, ThumbnailEntry>,
+    items: &[Wallpaper],
+) {
+    let keep: HashSet<&WallpaperId> = items.iter().map(|w| &w.id).collect();
+    thumbnails.retain(|id, entry| {
+        if keep.contains(id) {
+            return true;
+        }
+        if let ThumbnailEntry::InFlight { cancel, handle, .. } = entry {
+            cancel.cancel();
+            handle.abort();
+        }
+        false
+    });
+}
+
+struct ThumbnailDelivery {
     generation: u64,
     scope: SessionScope,
     id: WallpaperId,
+    offline: bool,
     result: Result<LoadedThumbnail, ImagePipelineError>,
+}
+
+fn apply_thumbnail_loaded(
+    current_scope: &SessionScope,
+    target_generation: u64,
+    delivery: ThumbnailDelivery,
     thumbnails: &mut HashMap<WallpaperId, ThumbnailEntry>,
-) {
+) -> ThumbnailApplyEffect {
+    let ThumbnailDelivery {
+        generation,
+        scope,
+        id,
+        offline,
+        result,
+    } = delivery;
     if &scope != current_scope || generation != target_generation {
-        return;
+        return ThumbnailApplyEffect::Ignored;
     }
     let matches_in_flight = matches!(
         thumbnails.get(&id),
@@ -352,20 +430,23 @@ fn apply_thumbnail_loaded(
         }) if *g == generation && *s == scope
     );
     if !matches_in_flight {
-        return;
+        return ThumbnailApplyEffect::Ignored;
     }
     match result {
         Ok(loaded) => {
+            let source = loaded.source;
             thumbnails.insert(
                 id,
                 ThumbnailEntry::Loaded {
                     handle: loaded.handle,
-                    stale: loaded.stale,
+                    stale: loaded.stale || offline,
                 },
             );
+            ThumbnailApplyEffect::Loaded(source)
         }
         Err(ImagePipelineError::Cancelled | ImagePipelineError::ScopeChanged) => {
             thumbnails.remove(&id);
+            ThumbnailApplyEffect::CancelledOrScopeChanged
         }
         Err(err) => {
             thumbnails.insert(
@@ -374,6 +455,7 @@ fn apply_thumbnail_loaded(
                     message: thumbnail_error_message(&err),
                 },
             );
+            ThumbnailApplyEffect::Failed(err)
         }
     }
 }
@@ -382,8 +464,11 @@ struct GalleryState {
     kind: GalleryKind,
     controller: DiscoveryController,
     scrollable_id: Id,
+    focus_id: Id,
+    retry_focus_id: Id,
     metrics: GridMetrics,
     selected: Option<usize>,
+    selected_id: Option<WallpaperId>,
     page_in_flight: Option<InFlightPage>,
     thumbnails: HashMap<WallpaperId, ThumbnailEntry>,
 }
@@ -394,8 +479,11 @@ impl GalleryState {
             kind,
             controller,
             scrollable_id: Id::unique(),
+            focus_id: Id::unique(),
+            retry_focus_id: Id::unique(),
             metrics: GridMetrics::default(),
             selected: None,
+            selected_id: None,
             page_in_flight: None,
             thumbnails: HashMap::new(),
         }
@@ -416,6 +504,11 @@ impl GalleryState {
         self.cancel_in_flight_thumbnails();
         self.thumbnails.clear();
         self.selected = None;
+        self.selected_id = None;
+    }
+
+    fn prepare_warm_refresh(&mut self) {
+        cancel_in_flight_for_warm_refresh(&mut self.page_in_flight, &mut self.thumbnails);
     }
 
     fn clear_for_reload(&mut self) -> Task<Message> {
@@ -473,8 +566,11 @@ impl GalleryState {
 struct CollectionsState {
     controller: CollectionsController,
     scrollable_id: Id,
+    focus_id: Id,
+    retry_focus_id: Id,
     metrics: GridMetrics,
     selected: Option<usize>,
+    selected_id: Option<WallpaperId>,
     list_in_flight: Option<InFlightCollectionList>,
     page_in_flight: Option<InFlightPage>,
     thumbnails: HashMap<WallpaperId, ThumbnailEntry>,
@@ -483,15 +579,21 @@ struct CollectionsState {
 impl CollectionsState {
     fn new(controller: CollectionsController) -> Self {
         let mut metrics = GridMetrics::default();
-        metrics.set_window_size(
-            (metrics.window_width - COLLECTIONS_SIDEBAR_WIDTH - 16.0).max(320.0),
-            800.0,
+        let layout = LayoutMetrics::default();
+        metrics.set_layout_with_compact(
+            layout.window_width,
+            layout.gallery_avail_width(true, COLLECTIONS_SIDEBAR_WIDTH, true),
+            layout.gallery_avail_height(),
+            layout.compact_height,
         );
         Self {
             controller,
             scrollable_id: Id::unique(),
+            focus_id: Id::unique(),
+            retry_focus_id: Id::unique(),
             metrics,
             selected: None,
+            selected_id: None,
             list_in_flight: None,
             page_in_flight: None,
             thumbnails: HashMap::new(),
@@ -513,6 +615,7 @@ impl CollectionsState {
         self.cancel_in_flight_thumbnails();
         self.thumbnails.clear();
         self.selected = None;
+        self.selected_id = None;
         self.metrics.scroll_y = 0.0;
     }
 
@@ -537,6 +640,10 @@ impl CollectionsState {
             op.handle.abort();
         }
         self.clear_items_work();
+    }
+
+    fn prepare_items_warm_refresh(&mut self) {
+        cancel_in_flight_for_warm_refresh(&mut self.page_in_flight, &mut self.thumbnails);
     }
 
     fn sync_visible_thumbnails(
@@ -564,8 +671,11 @@ impl CollectionsState {
 struct TagState {
     controller: TagPageController,
     scrollable_id: Id,
+    focus_id: Id,
+    retry_focus_id: Id,
     metrics: GridMetrics,
     selected: Option<usize>,
+    selected_id: Option<WallpaperId>,
     metadata_in_flight: Option<InFlightTagMetadata>,
     page_in_flight: Option<InFlightPage>,
     thumbnails: HashMap<WallpaperId, ThumbnailEntry>,
@@ -576,8 +686,11 @@ impl TagState {
         Self {
             controller,
             scrollable_id: Id::unique(),
+            focus_id: Id::unique(),
+            retry_focus_id: Id::unique(),
             metrics: GridMetrics::default(),
             selected: None,
+            selected_id: None,
             metadata_in_flight: None,
             page_in_flight: None,
             thumbnails: HashMap::new(),
@@ -599,6 +712,7 @@ impl TagState {
         self.cancel_in_flight_thumbnails();
         self.thumbnails.clear();
         self.selected = None;
+        self.selected_id = None;
     }
 
     fn clear_items_for_reload(&mut self) -> Task<Message> {
@@ -612,6 +726,10 @@ impl TagState {
         }
         self.clear_items_work();
         self.metrics.scroll_y = 0.0;
+    }
+
+    fn prepare_items_warm_refresh(&mut self) {
+        cancel_in_flight_for_warm_refresh(&mut self.page_in_flight, &mut self.thumbnails);
     }
 
     fn sync_visible_thumbnails(
@@ -639,8 +757,11 @@ impl TagState {
 struct UploaderState {
     controller: UploaderController,
     scrollable_id: Id,
+    focus_id: Id,
+    retry_focus_id: Id,
     metrics: GridMetrics,
     selected: Option<usize>,
+    selected_id: Option<WallpaperId>,
     page_in_flight: Option<InFlightPage>,
     thumbnails: HashMap<WallpaperId, ThumbnailEntry>,
 }
@@ -650,8 +771,11 @@ impl UploaderState {
         Self {
             controller,
             scrollable_id: Id::unique(),
+            focus_id: Id::unique(),
+            retry_focus_id: Id::unique(),
             metrics: GridMetrics::default(),
             selected: None,
+            selected_id: None,
             page_in_flight: None,
             thumbnails: HashMap::new(),
         }
@@ -672,7 +796,12 @@ impl UploaderState {
         self.cancel_in_flight_thumbnails();
         self.thumbnails.clear();
         self.selected = None;
+        self.selected_id = None;
         self.metrics.scroll_y = 0.0;
+    }
+
+    fn prepare_warm_refresh(&mut self) {
+        cancel_in_flight_for_warm_refresh(&mut self.page_in_flight, &mut self.thumbnails);
     }
 
     fn clear_for_reload(&mut self) -> Task<Message> {
@@ -682,6 +811,7 @@ impl UploaderState {
         self.cancel_in_flight_thumbnails();
         self.thumbnails.clear();
         self.selected = None;
+        self.selected_id = None;
         reset_scroll_task(&self.scrollable_id, &mut self.metrics)
     }
 
@@ -716,22 +846,94 @@ fn thumbnail_error_message(error: &ImagePipelineError) -> String {
     }
 }
 
-fn gallery_keyboard_event(
+fn app_keyboard_event(
     event: iced::Event,
     status: iced::event::Status,
-    _window: iced::window::Id,
+    window: iced::window::Id,
 ) -> Option<Message> {
-    if status == iced::event::Status::Captured {
-        return None;
+    match event {
+        iced::Event::Window(iced::window::Event::Rescaled(_)) => {
+            Some(Message::WindowRescaled(window))
+        }
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            if matches!(
+                &key,
+                iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab)
+            ) && !modifiers.control()
+                && !modifiers.alt()
+                && !modifiers.logo()
+            {
+                return Some(if modifiers.shift() {
+                    Message::FocusPrevious
+                } else {
+                    Message::FocusNext
+                });
+            }
+
+            if !modifiers.control()
+                && !modifiers.alt()
+                && !modifiers.logo()
+                && key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+            {
+                return Some(Message::EscapePressed {
+                    captured: status == iced::event::Status::Captured,
+                });
+            }
+
+            if status == iced::event::Status::Captured {
+                return None;
+            }
+
+            if modifiers.command() && !modifiers.alt() {
+                if matches!(&key, iced::keyboard::Key::Character(ch) if ch.eq_ignore_ascii_case("f"))
+                {
+                    return Some(Message::FocusSearchShortcut);
+                }
+                if matches!(&key, iced::keyboard::Key::Character(ch) if ch.eq_ignore_ascii_case("k"))
+                {
+                    return Some(Message::OpenSpotlight);
+                }
+                if matches!(&key, iced::keyboard::Key::Character(ch) if ch == "=" || ch == "+") {
+                    return Some(Message::AdjustUiScalePercent(10));
+                }
+                if matches!(&key, iced::keyboard::Key::Character(ch) if ch == "-" || ch == "_") {
+                    return Some(Message::AdjustUiScalePercent(-10));
+                }
+                if matches!(&key, iced::keyboard::Key::Character(ch) if ch == "0") {
+                    return Some(Message::ResetUiScale);
+                }
+                if matches!(&key, iced::keyboard::Key::Character(ch) if ch == "\\") {
+                    return Some(Message::ToggleSidebar);
+                }
+            }
+
+            if !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
+                if matches!(&key, iced::keyboard::Key::Character(ch) if ch == "?") {
+                    return Some(Message::OpenShortcutHelp);
+                }
+                if matches!(&key, iced::keyboard::Key::Character(ch) if ch.eq_ignore_ascii_case("i"))
+                {
+                    return Some(Message::ToggleInspector);
+                }
+                if key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Space) {
+                    return Some(Message::GalleryOpenQuickLook);
+                }
+                if matches!(&key, iced::keyboard::Key::Character(ch) if ch == "[") {
+                    return Some(Message::DetailStepPrev);
+                }
+                if matches!(&key, iced::keyboard::Key::Character(ch) if ch == "]") {
+                    return Some(Message::DetailStepNext);
+                }
+                if matches!(&key, iced::keyboard::Key::Character(ch) if ch.eq_ignore_ascii_case("z"))
+                {
+                    return Some(Message::DetailToggleActualPixels);
+                }
+                return GridKey::from_iced_key(&key).map(Message::RuntimeGalleryKey);
+            }
+            None
+        }
+        _ => None,
     }
-    if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) = event
-        && !modifiers.control()
-        && !modifiers.alt()
-        && !modifiers.logo()
-    {
-        return GridKey::from_iced_key(&key).map(Message::RuntimeGalleryKey);
-    }
-    None
 }
 
 enum DetailMetadataState {
@@ -798,6 +1000,8 @@ struct DetailState {
     return_to: GalleryKind,
     metadata: DetailMetadataState,
     preview: DetailPreviewState,
+    blurred_backdrop: Option<iced_image::Handle>,
+    blur_handle: Option<Handle>,
     download: DetailDownloadState,
     copy_feedback: Option<String>,
 }
@@ -821,6 +1025,9 @@ impl DetailState {
     fn cancel_preview(&mut self) {
         if let DetailPreviewState::Loading { cancel, handle, .. } = &self.preview {
             cancel.cancel();
+            handle.abort();
+        }
+        if let Some(handle) = self.blur_handle.take() {
             handle.abort();
         }
         self.preview = DetailPreviewState::Idle;
@@ -876,25 +1083,6 @@ fn select_fallback_preview_url(thumbs: &Thumbs) -> &str {
     }
 }
 
-fn detail_keyboard_event(
-    event: iced::Event,
-    status: iced::event::Status,
-    _window: iced::window::Id,
-) -> Option<Message> {
-    if status == iced::event::Status::Captured {
-        return None;
-    }
-    if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) = event
-        && !modifiers.control()
-        && !modifiers.alt()
-        && !modifiers.logo()
-        && key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
-    {
-        return Some(Message::DetailBack);
-    }
-    None
-}
-
 async fn pick_download_destination(default_name: String) -> Option<PathBuf> {
     rfd::AsyncFileDialog::new()
         .set_title("Save original wallpaper")
@@ -904,12 +1092,87 @@ async fn pick_download_destination(default_name: String) -> Option<PathBuf> {
         .map(|handle| handle.path().to_path_buf())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SimilarityContext {
+    wallpaper_id: WallpaperId,
+    scope: SessionScope,
+    generation: u64,
+    denied: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveOverlay {
+    CompactMenu,
+    SearchFilters,
+    Spotlight,
+    ShortcutHelp,
+    WallhavenHub,
+}
+
+#[derive(Debug, Clone)]
+struct HeaderFocusIds {
+    home: Id,
+    search: Id,
+    collections: Id,
+    account: Id,
+    settings: Id,
+    compact_menu_button: Id,
+    compact_menu_settings: Id,
+    compact_menu_close: Id,
+    sidebar_toggle: Id,
+    inspector_toggle: Id,
+    spotlight_button: Id,
+    shortcut_help_button: Id,
+    tile_fit_toggle: Id,
+    wallhaven_hub_button: Id,
+    hud_dismiss: Id,
+}
+
+impl HeaderFocusIds {
+    fn new() -> Self {
+        Self {
+            home: Id::unique(),
+            search: Id::unique(),
+            collections: Id::unique(),
+            account: Id::unique(),
+            settings: Id::unique(),
+            compact_menu_button: Id::unique(),
+            compact_menu_settings: Id::unique(),
+            compact_menu_close: Id::unique(),
+            sidebar_toggle: Id::unique(),
+            inspector_toggle: Id::unique(),
+            spotlight_button: Id::unique(),
+            shortcut_help_button: Id::unique(),
+            tile_fit_toggle: Id::unique(),
+            wallhaven_hub_button: Id::unique(),
+            hud_dismiss: Id::unique(),
+        }
+    }
+}
+
+fn ellipsize_username(username: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if username.chars().count() > max_chars {
+        let prefix: String = username.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    } else {
+        username.to_string()
+    }
+}
+
 pub struct WalloraApp {
     route: Route,
     nav_stack: Vec<Route>,
     paths: AppPaths,
     client: Arc<WallhavenClient>,
     session: SessionManager,
+    connectivity: CacheConnectivity,
+    layout: LayoutMetrics,
+    active_overlay: Option<ActiveOverlay>,
+    overlay_trigger_focus_id: Option<Id>,
+    header_ids: HeaderFocusIds,
     username_input: String,
     api_key_input: SecretString,
     next_op_id: u64,
@@ -937,8 +1200,18 @@ pub struct WalloraApp {
     search_ratios_input: String,
     search_colors_input: String,
     search_filter_error: Option<String>,
+    search_filters_draft: Option<SearchFiltersDraft>,
     search_filters_expanded: bool,
+    search_filters_button_id: Id,
+    search_button_id: Id,
+    search_clear_button_id: Id,
+    search_filters_apply_focus_id: Id,
+    search_filters_clear_focus_id: Id,
+    search_filters_cancel_focus_id: Id,
+    search_filters_close_focus_id: Id,
+    search_clear_filters_focus_id: Id,
     search_input_ids: SearchInputIds,
+    similarity_context: Option<SimilarityContext>,
     collections: CollectionsState,
     collections_username_input: String,
     collections_username_input_id: Id,
@@ -946,6 +1219,28 @@ pub struct WalloraApp {
     tag: TagState,
     uploader: UploaderState,
     detail: Option<DetailState>,
+    detail_back_focus_id: Id,
+    detail_save_focus_id: Id,
+    ui_prefs: UiPreferences,
+    vibrancy_active: bool,
+    system_reduced_motion: bool,
+    sidebar_collapsed: bool,
+    window_id: Option<iced::window::Id>,
+    window_maximized: bool,
+    traffic_lights_hovered: bool,
+    hovered_tile: Option<(GalleryKind, usize)>,
+    hover_anim: Animation<bool>,
+    hover_anim_now: Instant,
+    spotlight_query: String,
+    spotlight_input_id: Id,
+    spotlight_close_id: Id,
+    shortcut_help_close_id: Id,
+    wallhaven_hub_close_id: Id,
+    toast: Option<(HudLevel, String)>,
+    detail_actual_pixels: bool,
+    detail_web_tools_expanded: bool,
+    inspector_cache: HashMap<WallpaperId, Wallpaper>,
+    inspector_in_flight: Option<(WallpaperId, InFlight)>,
 }
 
 fn cache_open_warning(error: &CacheError) -> &'static str {
@@ -955,6 +1250,48 @@ fn cache_open_warning(error: &CacheError) -> &'static str {
         }
         _ => "The image cache could not be opened, so images will not be cached in this window.",
     }
+}
+
+fn toggle_comma_token(raw: &str, token: &str) -> String {
+    let mut parts: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if let Some(pos) = parts
+        .iter()
+        .position(|part| part.eq_ignore_ascii_case(token))
+    {
+        parts.remove(pos);
+    } else {
+        parts.push(token.to_string());
+    }
+    parts.join(", ")
+}
+
+fn remove_comma_token(raw: &str, token: &str) -> String {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && !part.eq_ignore_ascii_case(token))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn build_blurred_backdrop(handle: &iced_image::Handle) -> Option<iced_image::Handle> {
+    let rgba = match handle {
+        iced_image::Handle::Path(_, path) => image::open(path).ok()?.to_rgba8(),
+        iced_image::Handle::Bytes(_, bytes) => image::load_from_memory(bytes).ok()?.to_rgba8(),
+        iced_image::Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        } => image::RgbaImage::from_raw(*width, *height, pixels.to_vec())?,
+    };
+    let tiny = image::imageops::resize(&rgba, 128, 72, image::imageops::FilterType::Triangle);
+    let blurred = image::imageops::fast_blur(&tiny, 14.0);
+    Some(iced_image::Handle::from_rgba(128, 72, blurred.into_raw()))
 }
 
 impl WalloraApp {
@@ -1079,6 +1416,12 @@ impl WalloraApp {
         let uploader = UploaderState::new(UploaderController::from_session(&session));
         let search_resolutions_input = format_resolutions(&defaults.resolutions);
         let search_ratios_input = format_ratios(&defaults.aspect_ratios);
+        let ui_prefs = session.local_preferences().ui.sanitized();
+        let system_reduced_motion = wallora_windows::system_prefers_reduced_motion();
+        let now = Instant::now();
+        let hover_anim = Animation::new(false)
+            .duration(Duration::from_millis(190))
+            .easing(apple_spring_easing());
 
         let mut app = Self {
             route: Route::Home,
@@ -1086,6 +1429,11 @@ impl WalloraApp {
             paths,
             client,
             session,
+            connectivity: CacheConnectivity::Online,
+            layout: LayoutMetrics::default(),
+            active_overlay: None,
+            overlay_trigger_focus_id: None,
+            header_ids: HeaderFocusIds::new(),
             username_input: String::new(),
             api_key_input: SecretString::new(""),
             next_op_id: 1,
@@ -1113,8 +1461,18 @@ impl WalloraApp {
             search_ratios_input,
             search_colors_input: String::new(),
             search_filter_error: None,
-            search_filters_expanded: true,
+            search_filters_draft: None,
+            search_filters_expanded: false,
+            search_filters_button_id: Id::unique(),
+            search_button_id: Id::unique(),
+            search_clear_button_id: Id::unique(),
+            search_filters_apply_focus_id: Id::unique(),
+            search_filters_clear_focus_id: Id::unique(),
+            search_filters_cancel_focus_id: Id::unique(),
+            search_filters_close_focus_id: Id::unique(),
+            search_clear_filters_focus_id: Id::unique(),
             search_input_ids: SearchInputIds::new(),
+            similarity_context: None,
             collections,
             collections_username_input: String::new(),
             collections_username_input_id: Id::unique(),
@@ -1122,7 +1480,32 @@ impl WalloraApp {
             tag,
             uploader,
             detail: None,
+            detail_back_focus_id: Id::unique(),
+            detail_save_focus_id: Id::unique(),
+            ui_prefs,
+            vibrancy_active: false,
+            system_reduced_motion,
+            sidebar_collapsed: false,
+            window_id: None,
+            window_maximized: false,
+            traffic_lights_hovered: false,
+            hovered_tile: None,
+            hover_anim,
+            hover_anim_now: now,
+            spotlight_query: String::new(),
+            spotlight_input_id: Id::unique(),
+            spotlight_close_id: Id::unique(),
+            shortcut_help_close_id: Id::unique(),
+            wallhaven_hub_close_id: Id::unique(),
+            toast: None,
+            detail_actual_pixels: false,
+            detail_web_tools_expanded: true,
+            inspector_cache: HashMap::new(),
+            inspector_in_flight: None,
         };
+
+        let default_size = Size::new(app.layout.window_width, app.layout.window_height);
+        app.apply_layout_metrics(default_size / app.scale_factor());
 
         let startup_task = app.spawn_active_account_refresh(true);
         (app, startup_task)
@@ -1138,6 +1521,17 @@ impl WalloraApp {
         (app, Task::batch([startup_task, home_task]))
     }
 
+    /// Runtime application entry point sized from the clamped work-area window dimensions.
+    pub fn boot_interactive_with_size(
+        paths: AppPaths,
+        cache_host: Option<Arc<CacheHost>>,
+        size: Size,
+    ) -> (Self, Task<Message>) {
+        let (mut app, task) = Self::boot_interactive(paths, cache_host);
+        app.apply_layout_metrics(size / app.scale_factor());
+        (app, task)
+    }
+
     pub fn title(&self) -> String {
         format!(
             "Wallora — {} (Unofficial Wallhaven Client)",
@@ -1149,21 +1543,38 @@ impl WalloraApp {
         wallora_theme()
     }
 
-    pub fn subscription(&self) -> Subscription<Message> {
-        let resize = iced::window::resize_events().map(|(_id, size)| Message::WindowResized(size));
-        match self.route {
-            Route::Home
-            | Route::Search
-            | Route::Collections
-            | Route::Tag(_)
-            | Route::Uploader(_) => {
-                Subscription::batch([resize, iced::event::listen_with(gallery_keyboard_event)])
-            }
-            Route::Detail(_) => {
-                Subscription::batch([resize, iced::event::listen_with(detail_keyboard_event)])
-            }
-            Route::Account | Route::Settings => resize,
+    pub fn style(&self, _theme: &Theme) -> iced::theme::Style {
+        iced::theme::Style {
+            background_color: self.surface_appearance().app_background_color(),
+            text_color: palette::TEXT_PRIMARY,
         }
+    }
+
+    pub fn scale_factor(&self) -> f32 {
+        self.ui_prefs.ui_scale()
+    }
+
+    fn effective_reduce_motion(&self) -> bool {
+        self.ui_prefs
+            .reduce_motion
+            .unwrap_or(self.system_reduced_motion)
+    }
+
+    fn surface_appearance(&self) -> SurfaceAppearance {
+        SurfaceAppearance {
+            translucent: self.vibrancy_active && self.ui_prefs.backdrop_mode != BackdropMode::Solid,
+        }
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let opened = iced::window::open_events().map(Message::WindowOpened);
+        let resize = iced::window::resize_events().map(|(_id, size)| Message::WindowResized(size));
+        let events = iced::event::listen_with(app_keyboard_event);
+        let mut subs = vec![opened, resize, events];
+        if !self.effective_reduce_motion() && self.hover_anim.is_animating(self.hover_anim_now) {
+            subs.push(iced::window::frames().map(Message::AnimationTick));
+        }
+        Subscription::batch(subs)
     }
 
     fn gallery(&self, kind: GalleryKind) -> &GalleryState {
@@ -1218,12 +1629,109 @@ impl WalloraApp {
     }
 
     fn set_gallery_selected(&mut self, kind: GalleryKind, selected: Option<usize>) {
+        let selected_id =
+            selected.and_then(|idx| self.gallery_items(kind).get(idx).map(|w| w.id.clone()));
         match kind {
-            GalleryKind::Home => self.home.selected = selected,
-            GalleryKind::Search => self.search.selected = selected,
-            GalleryKind::Collections => self.collections.selected = selected,
-            GalleryKind::Tag => self.tag.selected = selected,
-            GalleryKind::Uploader => self.uploader.selected = selected,
+            GalleryKind::Home => {
+                self.home.selected = selected;
+                self.home.selected_id = selected_id;
+            }
+            GalleryKind::Search => {
+                self.search.selected = selected;
+                self.search.selected_id = selected_id;
+            }
+            GalleryKind::Collections => {
+                self.collections.selected = selected;
+                self.collections.selected_id = selected_id;
+            }
+            GalleryKind::Tag => {
+                self.tag.selected = selected;
+                self.tag.selected_id = selected_id;
+            }
+            GalleryKind::Uploader => {
+                self.uploader.selected = selected;
+                self.uploader.selected_id = selected_id;
+            }
+        }
+    }
+
+    fn gallery_focus_id(&self, kind: GalleryKind) -> &Id {
+        match kind {
+            GalleryKind::Home => &self.home.focus_id,
+            GalleryKind::Search => &self.search.focus_id,
+            GalleryKind::Collections => &self.collections.focus_id,
+            GalleryKind::Tag => &self.tag.focus_id,
+            GalleryKind::Uploader => &self.uploader.focus_id,
+        }
+    }
+
+    fn gallery_retry_focus_id(&self, kind: GalleryKind) -> &Id {
+        match kind {
+            GalleryKind::Home => &self.home.retry_focus_id,
+            GalleryKind::Search => &self.search.retry_focus_id,
+            GalleryKind::Collections => &self.collections.retry_focus_id,
+            GalleryKind::Tag => &self.tag.retry_focus_id,
+            GalleryKind::Uploader => &self.uploader.retry_focus_id,
+        }
+    }
+
+    fn gallery_is_failed(&self, kind: GalleryKind) -> bool {
+        let status = match kind {
+            GalleryKind::Home => self.home.controller.status(),
+            GalleryKind::Search => self.search.controller.status(),
+            GalleryKind::Collections => self.collections.controller.items_status(),
+            GalleryKind::Tag => self.tag.controller.items_status(),
+            GalleryKind::Uploader => self.uploader.controller.status(),
+        };
+        matches!(status, DiscoveryStatus::Failed { .. })
+    }
+
+    fn sync_selection_by_id(&mut self, kind: GalleryKind) {
+        let items = self.gallery_items(kind);
+        let metrics = self.gallery_metrics(kind);
+        let prev_id = match kind {
+            GalleryKind::Home => self.home.selected_id.clone(),
+            GalleryKind::Search => self.search.selected_id.clone(),
+            GalleryKind::Collections => self.collections.selected_id.clone(),
+            GalleryKind::Tag => self.tag.selected_id.clone(),
+            GalleryKind::Uploader => self.uploader.selected_id.clone(),
+        };
+        let (next_idx, next_id) = if items.is_empty() {
+            (None, None)
+        } else if let Some(id) = prev_id {
+            if let Some(pos) = items.iter().position(|w| w.id == id) {
+                (Some(pos), Some(id))
+            } else {
+                let first_vis = metrics
+                    .visible_item_range(items.len())
+                    .start
+                    .min(items.len() - 1);
+                (Some(first_vis), Some(items[first_vis].id.clone()))
+            }
+        } else {
+            (None, None)
+        };
+        match kind {
+            GalleryKind::Home => {
+                self.home.selected = next_idx;
+                self.home.selected_id = next_id;
+            }
+            GalleryKind::Search => {
+                self.search.selected = next_idx;
+                self.search.selected_id = next_id;
+            }
+            GalleryKind::Collections => {
+                self.collections.selected = next_idx;
+                self.collections.selected_id = next_id;
+            }
+            GalleryKind::Tag => {
+                self.tag.selected = next_idx;
+                self.tag.selected_id = next_id;
+            }
+            GalleryKind::Uploader => {
+                self.uploader.selected = next_idx;
+                self.uploader.selected_id = next_id;
+            }
         }
     }
 
@@ -1483,7 +1991,7 @@ impl WalloraApp {
 
     fn back_label_for_stack(&self) -> &'static str {
         match self.nav_stack.last() {
-            Some(Route::Home) => "Back to Home",
+            Some(Route::Home) => "Back to Browse",
             Some(Route::Search) => "Back to Search",
             Some(Route::Collections) => "Back to Collections",
             Some(Route::Tag(_)) => "Back to Tag",
@@ -1491,7 +1999,7 @@ impl WalloraApp {
             Some(Route::Detail(_)) => "Back to Wallpaper",
             Some(Route::Account) => "Back to Account",
             Some(Route::Settings) => "Back to Settings",
-            None => "Back to Home",
+            None => "Back to Browse",
         }
     }
 
@@ -1647,6 +2155,181 @@ impl WalloraApp {
         }
     }
 
+    fn is_connectivity_error(error: &ProviderError) -> bool {
+        matches!(error, ProviderError::Network | ProviderError::Timeout)
+    }
+
+    fn set_connectivity(&mut self, next: CacheConnectivity) {
+        if self.connectivity == next {
+            return;
+        }
+        self.connectivity = next;
+        let stale = next == CacheConnectivity::Offline;
+        if let Some(cache) = &self.cache {
+            cache.notify_connectivity(next);
+        }
+        mark_thumbnails_stale(&mut self.home.thumbnails, stale);
+        mark_thumbnails_stale(&mut self.search.thumbnails, stale);
+        mark_thumbnails_stale(&mut self.collections.thumbnails, stale);
+        mark_thumbnails_stale(&mut self.tag.thumbnails, stale);
+        mark_thumbnails_stale(&mut self.uploader.thumbnails, stale);
+        if let Some(detail) = &mut self.detail
+            && let DetailPreviewState::Loaded {
+                stale: preview_stale,
+                ..
+            } = &mut detail.preview
+        {
+            *preview_stale = stale;
+        }
+    }
+
+    fn record_provider_ok(&mut self) {
+        self.set_connectivity(CacheConnectivity::Online);
+    }
+
+    fn record_provider_error(&mut self, error: &ProviderError) {
+        if Self::is_connectivity_error(error) {
+            self.set_connectivity(CacheConnectivity::Offline);
+        }
+    }
+
+    fn gallery_offline_cached_visible(&self, kind: GalleryKind) -> bool {
+        self.connectivity == CacheConnectivity::Offline && !self.gallery_items(kind).is_empty()
+    }
+
+    fn detail_offline_cached_visible(&self) -> bool {
+        self.connectivity == CacheConnectivity::Offline
+            && self.detail.as_ref().is_some_and(|detail| {
+                detail.wallpaper().is_some()
+                    || matches!(detail.preview, DetailPreviewState::Loaded { .. })
+            })
+    }
+
+    fn prune_gallery_after_page_one(&mut self, kind: GalleryKind) -> Task<Message> {
+        match kind {
+            GalleryKind::Home => {
+                let items = self.home.controller.items().to_vec();
+                prune_thumbnails_to_items(&mut self.home.thumbnails, &items);
+            }
+            GalleryKind::Search => {
+                let items = self.search.controller.items().to_vec();
+                prune_thumbnails_to_items(&mut self.search.thumbnails, &items);
+            }
+            GalleryKind::Collections => {
+                let items = self.collections.controller.items().to_vec();
+                prune_thumbnails_to_items(&mut self.collections.thumbnails, &items);
+            }
+            GalleryKind::Tag => {
+                let items = self.tag.controller.items().to_vec();
+                prune_thumbnails_to_items(&mut self.tag.thumbnails, &items);
+            }
+            GalleryKind::Uploader => {
+                let items = self.uploader.controller.items().to_vec();
+                prune_thumbnails_to_items(&mut self.uploader.thumbnails, &items);
+            }
+        }
+        self.sync_selection_by_id(kind);
+        self.clamp_gallery_scroll(kind)
+    }
+
+    fn clamp_gallery_scroll(&mut self, kind: GalleryKind) -> Task<Message> {
+        let metrics = self.gallery_metrics(kind);
+        let offset = metrics.clamped_scroll_y(self.gallery_items(kind).len());
+        if offset == metrics.scroll_y {
+            return Task::none();
+        }
+
+        self.gallery_metrics_mut(kind).scroll_y = offset;
+        if self.active_gallery_kind() == Some(kind) {
+            operation::scroll_to(
+                self.gallery_scrollable_id(kind).clone(),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(offset),
+                },
+            )
+        } else {
+            Task::none()
+        }
+    }
+
+    fn apply_layout_metrics(&mut self, size: Size) {
+        let mut layout = LayoutMetrics::from_window_state(
+            size.width,
+            size.height,
+            self.sidebar_collapsed,
+            self.ui_prefs.inspector_open,
+        );
+        if self.ui_prefs.macos_traffic_lights && layout.show_settings_in_menu() {
+            layout.header_height += CAPTION_TARGET_SIZE + 12.0;
+        }
+        self.layout = layout;
+        if !layout.show_settings_in_menu()
+            && self.active_overlay == Some(ActiveOverlay::CompactMenu)
+        {
+            self.active_overlay = None;
+            self.overlay_trigger_focus_id = None;
+        }
+        let full_w = layout.gallery_avail_width(false, 0.0, true);
+        let collections_w = layout.gallery_avail_width(true, COLLECTIONS_SIDEBAR_WIDTH, true);
+        let h = layout.gallery_avail_height();
+        let tile_px = self.ui_prefs.tile_target_width_px;
+        for (metrics, avail_w) in [
+            (&mut self.home.metrics, full_w),
+            (&mut self.search.metrics, full_w),
+            (&mut self.collections.metrics, collections_w),
+            (&mut self.tag.metrics, full_w),
+            (&mut self.uploader.metrics, full_w),
+        ] {
+            metrics.set_tile_target_width(tile_px);
+            metrics.set_layout_with_compact(size.width, avail_w, h, layout.compact_height);
+        }
+    }
+
+    fn seed_search_filters_draft(&self) -> SearchFiltersDraft {
+        SearchFiltersDraft::from_applied(
+            self.search.controller.filters(),
+            &self.search_atleast_input,
+            &self.search_resolutions_input,
+            &self.search_ratios_input,
+            &self.search_colors_input,
+        )
+    }
+
+    fn clear_overlay_and_draft(&mut self) -> Option<Id> {
+        let was_open = self.active_overlay.take().is_some()
+            || self.search_filters_expanded
+            || self.search_filters_draft.is_some();
+        self.search_filters_expanded = false;
+        self.search_filters_draft = None;
+        let trigger = self.overlay_trigger_focus_id.take();
+        if was_open { trigger } else { None }
+    }
+
+    fn dismiss_active_overlay(&mut self) -> Task<Message> {
+        if let Some(id) = self.clear_overlay_and_draft() {
+            operation::focus(self.overlay_return_focus(id))
+        } else {
+            Task::none()
+        }
+    }
+
+    fn overlay_return_focus(&self, trigger: Id) -> Id {
+        if !self.layout.sidebar_visible
+            && (trigger == self.header_ids.spotlight_button
+                || trigger == self.header_ids.shortcut_help_button
+                || trigger == self.header_ids.wallhaven_hub_button)
+        {
+            self.header_ids.search.clone()
+        } else if !self.layout.show_settings_in_menu()
+            && trigger == self.header_ids.compact_menu_button
+        {
+            self.header_ids.settings.clone()
+        } else {
+            trigger
+        }
+    }
+
     fn allocate_op_id(&mut self) -> u64 {
         let id = self.next_op_id;
         self.next_op_id += 1;
@@ -1668,6 +2351,8 @@ impl WalloraApp {
             op.handle.abort();
         }
         self.cancel_sign_in();
+        self.clear_overlay_and_draft();
+        self.similarity_context = None;
         self.nav_stack.clear();
         self.clear_detail_and_return_to_gallery();
 
@@ -1706,6 +2391,13 @@ impl WalloraApp {
         self.uploader.clear_all_work();
         self.uploader.controller.sync_session(&self.session);
 
+        self.hovered_tile = None;
+        self.toast = None;
+        self.inspector_cache.clear();
+        if let Some((_, op)) = self.inspector_in_flight.take() {
+            op.handle.abort();
+        }
+
         Some(self.ensure_route_loaded(self.route.clone()))
     }
 
@@ -1722,12 +2414,14 @@ impl WalloraApp {
             other => other,
         };
 
-        if *self.search.controller.status() == DiscoveryStatus::Idle
+        if self.search_filters_draft.is_none()
+            && *self.search.controller.status() == DiscoveryStatus::Idle
             && !self.search.controller.is_loading()
             && self.search_query_input.is_empty()
             && self.search_atleast_input.is_empty()
             && self.search_colors_input.is_empty()
         {
+            self.similarity_context = None;
             self.search.reset_for_scope(
                 scope.clone(),
                 DiscoveryView::Search,
@@ -1793,6 +2487,7 @@ impl WalloraApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Navigate(route) => {
+                self.clear_overlay_and_draft();
                 if self.route != route {
                     tracing::info!(?route, "navigated view");
                     self.nav_stack.clear();
@@ -1865,19 +2560,22 @@ impl WalloraApp {
                 self.api_key_input = SecretString::new("");
 
                 match result {
-                    Ok(probe) => match self.session.commit_sign_in(probe) {
-                        Ok(SignInCommitOutcome::Applied { .. }) => {
-                            self.username_input.clear();
-                            return self
-                                .retire_changed_scope(&previous)
-                                .unwrap_or_else(Task::none);
+                    Ok(probe) => {
+                        self.record_provider_ok();
+                        match self.session.commit_sign_in(probe) {
+                            Ok(SignInCommitOutcome::Applied { .. }) => {
+                                self.username_input.clear();
+                                return self
+                                    .retire_changed_scope(&previous)
+                                    .unwrap_or_else(Task::none);
+                            }
+                            Ok(SignInCommitOutcome::DiscardedStale) => {}
+                            Err(err) => {
+                                self.session
+                                    .set_notice(Some(SessionNotice::error(err.to_string())));
+                            }
                         }
-                        Ok(SignInCommitOutcome::DiscardedStale) => {}
-                        Err(err) => {
-                            self.session
-                                .set_notice(Some(SessionNotice::error(err.to_string())));
-                        }
-                    },
+                    }
                     Err(err) => {
                         self.session
                             .set_notice(Some(SessionNotice::error(err.to_string())));
@@ -2044,96 +2742,267 @@ impl WalloraApp {
                 self.search_query_input = query;
                 Task::none()
             }
-            Message::SearchSubmit => self.submit_search(),
-            Message::SearchClear => self.clear_search(),
+            Message::SearchSubmit => {
+                if self.active_overlay == Some(ActiveOverlay::SearchFilters) {
+                    self.apply_search_filters_draft()
+                } else {
+                    self.submit_search()
+                }
+            }
+            Message::SearchClear => {
+                if self.active_overlay == Some(ActiveOverlay::SearchFilters)
+                    && let Some(draft) = &mut self.search_filters_draft
+                {
+                    let defaults = self.session.browse_defaults();
+                    draft.filters = DiscoveryFilters::from_defaults(&defaults);
+                    draft.atleast_input.clear();
+                    draft.resolutions_input = format_resolutions(&defaults.resolutions);
+                    draft.ratios_input = format_ratios(&defaults.aspect_ratios);
+                    draft.colors_input.clear();
+                    draft.error = None;
+                    Task::none()
+                } else {
+                    self.clear_search()
+                }
+            }
             Message::SearchToggleFiltersPanel => {
-                self.search_filters_expanded = !self.search_filters_expanded;
-                Task::none()
+                if self.active_overlay == Some(ActiveOverlay::SearchFilters) {
+                    self.dismiss_active_overlay()
+                } else {
+                    self.search_filters_draft = Some(self.seed_search_filters_draft());
+                    self.active_overlay = Some(ActiveOverlay::SearchFilters);
+                    self.search_filters_expanded = true;
+                    self.overlay_trigger_focus_id = Some(self.search_filters_button_id.clone());
+                    operation::focus(self.search_input_ids.atleast.clone())
+                }
             }
             Message::SearchToggleCategory(category) => {
-                let mut filters = self.search.controller.filters().clone();
-                match category {
-                    Category::General => filters.categories.general = !filters.categories.general,
-                    Category::Anime => filters.categories.anime = !filters.categories.anime,
-                    Category::People => filters.categories.people = !filters.categories.people,
+                if self.active_overlay == Some(ActiveOverlay::SearchFilters)
+                    && let Some(draft) = &mut self.search_filters_draft
+                {
+                    match category {
+                        Category::General => {
+                            draft.filters.categories.general = !draft.filters.categories.general;
+                        }
+                        Category::Anime => {
+                            draft.filters.categories.anime = !draft.filters.categories.anime;
+                        }
+                        Category::People => {
+                            draft.filters.categories.people = !draft.filters.categories.people;
+                        }
+                    }
+                    draft.error = None;
+                    Task::none()
+                } else {
+                    let mut filters = self.search.controller.filters().clone();
+                    match category {
+                        Category::General => {
+                            filters.categories.general = !filters.categories.general;
+                        }
+                        Category::Anime => filters.categories.anime = !filters.categories.anime,
+                        Category::People => filters.categories.people = !filters.categories.people,
+                    }
+                    self.apply_search_filters(filters)
                 }
-                self.apply_search_filters(filters)
             }
             Message::SearchTogglePurity(purity) => {
-                let mut filters = self.search.controller.filters().clone();
-                filters.purity = toggle_purity_mask(filters.purity, purity);
-                self.apply_search_filters(filters)
+                if self.active_overlay == Some(ActiveOverlay::SearchFilters)
+                    && let Some(draft) = &mut self.search_filters_draft
+                {
+                    draft.filters.purity = toggle_purity_mask(draft.filters.purity, purity);
+                    draft.error = None;
+                    Task::none()
+                } else {
+                    let mut filters = self.search.controller.filters().clone();
+                    filters.purity = toggle_purity_mask(filters.purity, purity);
+                    self.apply_search_filters(filters)
+                }
             }
             Message::SearchSelectSorting(sorting) => {
-                let mut filters = self.search.controller.filters().clone();
-                filters.sorting = Some(sorting);
-                if sorting == Sorting::Toplist && filters.top_range.is_none() {
-                    filters.top_range = Some(self.session.browse_defaults().toplist_range);
+                if self.active_overlay == Some(ActiveOverlay::SearchFilters)
+                    && let Some(draft) = &mut self.search_filters_draft
+                {
+                    draft.filters.sorting = Some(sorting);
+                    if sorting == Sorting::Toplist && draft.filters.top_range.is_none() {
+                        draft.filters.top_range =
+                            Some(self.session.browse_defaults().toplist_range);
+                    }
+                    draft.error = None;
+                    Task::none()
+                } else {
+                    let mut filters = self.search.controller.filters().clone();
+                    filters.sorting = Some(sorting);
+                    if sorting == Sorting::Toplist && filters.top_range.is_none() {
+                        filters.top_range = Some(self.session.browse_defaults().toplist_range);
+                    }
+                    self.apply_search_filters(filters)
                 }
-                self.apply_search_filters(filters)
             }
             Message::SearchSelectOrder(order) => {
-                let mut filters = self.search.controller.filters().clone();
-                filters.order = Some(order);
-                self.apply_search_filters(filters)
+                if self.active_overlay == Some(ActiveOverlay::SearchFilters)
+                    && let Some(draft) = &mut self.search_filters_draft
+                {
+                    draft.filters.order = Some(order);
+                    draft.error = None;
+                    Task::none()
+                } else {
+                    let mut filters = self.search.controller.filters().clone();
+                    filters.order = Some(order);
+                    self.apply_search_filters(filters)
+                }
             }
             Message::SearchSelectTopRange(range) => {
-                let mut filters = self.search.controller.filters().clone();
-                filters.top_range = Some(range);
-                if filters.sorting.is_none() {
-                    filters.sorting = Some(Sorting::Toplist);
+                if self.active_overlay == Some(ActiveOverlay::SearchFilters)
+                    && let Some(draft) = &mut self.search_filters_draft
+                {
+                    draft.filters.top_range = Some(range);
+                    if draft.filters.sorting.is_none() {
+                        draft.filters.sorting = Some(Sorting::Toplist);
+                    }
+                    draft.error = None;
+                    Task::none()
+                } else {
+                    let mut filters = self.search.controller.filters().clone();
+                    filters.top_range = Some(range);
+                    if filters.sorting.is_none() {
+                        filters.sorting = Some(Sorting::Toplist);
+                    }
+                    self.apply_search_filters(filters)
                 }
-                self.apply_search_filters(filters)
             }
             Message::SearchAtleastChanged(value) => {
-                self.search_atleast_input = value;
-                self.search_filter_error = None;
+                if self.active_overlay == Some(ActiveOverlay::SearchFilters)
+                    && let Some(draft) = &mut self.search_filters_draft
+                {
+                    draft.atleast_input = value;
+                    draft.error = None;
+                } else {
+                    self.search_atleast_input = value;
+                    self.search_filter_error = None;
+                }
                 Task::none()
             }
             Message::SearchResolutionsChanged(value) => {
-                self.search_resolutions_input = value;
-                self.search_filter_error = None;
+                if self.active_overlay == Some(ActiveOverlay::SearchFilters)
+                    && let Some(draft) = &mut self.search_filters_draft
+                {
+                    draft.resolutions_input = value;
+                    draft.error = None;
+                } else {
+                    self.search_resolutions_input = value;
+                    self.search_filter_error = None;
+                }
                 Task::none()
             }
             Message::SearchRatiosChanged(value) => {
-                self.search_ratios_input = value;
-                self.search_filter_error = None;
+                if self.active_overlay == Some(ActiveOverlay::SearchFilters)
+                    && let Some(draft) = &mut self.search_filters_draft
+                {
+                    draft.ratios_input = value;
+                    draft.error = None;
+                } else {
+                    self.search_ratios_input = value;
+                    self.search_filter_error = None;
+                }
                 Task::none()
             }
             Message::SearchColorsChanged(value) => {
-                self.search_colors_input = value;
-                self.search_filter_error = None;
+                if self.active_overlay == Some(ActiveOverlay::SearchFilters)
+                    && let Some(draft) = &mut self.search_filters_draft
+                {
+                    draft.colors_input = value;
+                    draft.error = None;
+                } else {
+                    self.search_colors_input = value;
+                    self.search_filter_error = None;
+                }
                 Task::none()
             }
-            Message::GalleryRefresh(kind) => match kind {
-                GalleryKind::Home | GalleryKind::Search => {
-                    let req = self.gallery_mut(kind).controller.refresh();
-                    self.reload_gallery(kind, req)
-                }
-                GalleryKind::Collections => {
-                    if let Some(req) = self.collections.controller.refresh_items() {
-                        self.reload_collections_items(req)
-                    } else {
-                        Task::none()
+            Message::GalleryRefresh(kind) => {
+                let warm = !self.gallery_items(kind).is_empty();
+                let fetch = match kind {
+                    GalleryKind::Home | GalleryKind::Search => {
+                        let req = if warm {
+                            self.gallery_mut(kind).prepare_warm_refresh();
+                            self.gallery_mut(kind).controller.refresh_keeping_warm()
+                        } else {
+                            self.gallery_mut(kind).controller.refresh()
+                        };
+                        if kind == GalleryKind::Search
+                            && let Some(context) = &mut self.similarity_context
+                            && context.scope == req.scope
+                        {
+                            context.generation = req.generation;
+                            context.denied = false;
+                        }
+                        if warm {
+                            self.spawn_page_request(kind, req)
+                        } else {
+                            self.reload_gallery(kind, req)
+                        }
                     }
-                }
-                GalleryKind::Tag => {
-                    if let Some(reqs) = self.tag.controller.refresh() {
-                        self.reload_tag_all(reqs)
-                    } else {
-                        Task::none()
+                    GalleryKind::Collections => {
+                        if !warm {
+                            if let Some(req) = self.collections.controller.refresh_items() {
+                                self.reload_collections_items(req)
+                            } else {
+                                Task::none()
+                            }
+                        } else if let Some(req) =
+                            self.collections.controller.refresh_items_keeping_warm()
+                        {
+                            self.collections.prepare_items_warm_refresh();
+                            self.spawn_collection_items_request(req)
+                        } else {
+                            Task::none()
+                        }
                     }
-                }
-                GalleryKind::Uploader => {
-                    if let Some(req) = self.uploader.controller.refresh() {
-                        self.reload_uploader_items(req)
-                    } else {
-                        Task::none()
+                    GalleryKind::Tag => {
+                        if !warm {
+                            if let Some(reqs) = self.tag.controller.refresh() {
+                                self.reload_tag_all(reqs)
+                            } else {
+                                Task::none()
+                            }
+                        } else if let Some(reqs) = self.tag.controller.refresh_keeping_warm() {
+                            self.tag.prepare_items_warm_refresh();
+                            let meta_task = self.spawn_tag_metadata_request(reqs.metadata);
+                            let page_task = self.spawn_tag_page_request(reqs.page);
+                            Task::batch([meta_task, page_task])
+                        } else {
+                            Task::none()
+                        }
                     }
+                    GalleryKind::Uploader => {
+                        if !warm {
+                            if let Some(req) = self.uploader.controller.refresh() {
+                                self.reload_uploader_items(req)
+                            } else {
+                                Task::none()
+                            }
+                        } else if let Some(req) = self.uploader.controller.refresh_keeping_warm() {
+                            self.uploader.prepare_warm_refresh();
+                            self.spawn_uploader_page_request(req)
+                        } else {
+                            Task::none()
+                        }
+                    }
+                };
+                if warm && self.active_gallery_kind() == Some(kind) {
+                    Task::batch([fetch, self.sync_gallery_thumbnails(kind)])
+                } else {
+                    fetch
                 }
-            },
+            }
             Message::GalleryRetry(kind) => match kind {
                 GalleryKind::Home | GalleryKind::Search => {
+                    if kind == GalleryKind::Search
+                        && let Some(ctx) = &mut self.similarity_context
+                        && ctx.scope == self.session.scope()
+                        && ctx.generation == self.search.controller.generation()
+                    {
+                        ctx.denied = false;
+                    }
                     let Some(req) = self.gallery_mut(kind).controller.retry() else {
                         return Task::none();
                     };
@@ -2161,9 +3030,61 @@ impl WalloraApp {
             Message::GallerySelectTile { kind, index } => {
                 if let Some(wallpaper) = self.gallery_items(kind).get(index).cloned() {
                     self.set_gallery_selected(kind, Some(index));
+                    if self.inspector_visible(kind) {
+                        return self.maybe_spawn_inspector_fetch(kind);
+                    }
                     let current = self.route.clone();
                     self.push_nav_stack(current);
                     return self.open_detail(wallpaper.id.clone(), Some(wallpaper), kind);
+                }
+                Task::none()
+            }
+            Message::GalleryOpenTile { kind, index } => {
+                if let Some(wallpaper) = self.gallery_items(kind).get(index).cloned() {
+                    self.set_gallery_selected(kind, Some(index));
+                    let current = self.route.clone();
+                    self.push_nav_stack(current);
+                    return self.open_detail(wallpaper.id.clone(), Some(wallpaper), kind);
+                }
+                Task::none()
+            }
+            Message::GalleryOpenQuickLook => {
+                if matches!(self.route, Route::Detail(_)) {
+                    return self.detail_back();
+                }
+                if let Some(kind) = self.active_gallery_kind() {
+                    let items = self.gallery_items(kind);
+                    if let Some(idx) = self
+                        .gallery_selected(kind)
+                        .filter(|&i| i < items.len())
+                        .or_else(|| (!items.is_empty()).then_some(0))
+                        && let Some(wallpaper) = items.get(idx).cloned()
+                    {
+                        self.set_gallery_selected(kind, Some(idx));
+                        let current = self.route.clone();
+                        self.push_nav_stack(current);
+                        return self.open_detail(wallpaper.id.clone(), Some(wallpaper), kind);
+                    }
+                }
+                Task::none()
+            }
+            Message::GalleryHoverEnter { kind, index } => {
+                self.hovered_tile = Some((kind, index));
+                let now = Instant::now();
+                self.hover_anim_now = now;
+                if self.effective_reduce_motion() {
+                    self.hover_anim.go_mut(false, now);
+                } else {
+                    self.hover_anim.go_mut(true, now);
+                }
+                Task::none()
+            }
+            Message::GalleryHoverExit { kind, index } => {
+                if self.hovered_tile == Some((kind, index)) {
+                    self.hovered_tile = None;
+                    let now = Instant::now();
+                    self.hover_anim_now = now;
+                    self.hover_anim.go_mut(false, now);
                 }
                 Task::none()
             }
@@ -2217,6 +3138,19 @@ impl WalloraApp {
                         .retire_changed_scope(&previous)
                         .unwrap_or_else(Task::none),
                     ApplyOutcome::Applied { .. } => {
+                        self.record_provider_ok();
+                        if kind == GalleryKind::Search
+                            && let Some(ctx) = &mut self.similarity_context
+                            && ctx.scope == resp_scope
+                            && ctx.generation == resp_generation
+                        {
+                            ctx.denied = false;
+                        }
+                        let scroll = if resp_page == 1 {
+                            self.prune_gallery_after_page_one(kind)
+                        } else {
+                            Task::none()
+                        };
                         if self
                             .gallery(kind)
                             .page_in_flight
@@ -2230,12 +3164,21 @@ impl WalloraApp {
                             self.gallery_mut(kind).page_in_flight = None;
                         }
                         if self.active_gallery_kind() == Some(kind) {
-                            self.sync_gallery_thumbnails(kind)
+                            Task::batch([scroll, self.sync_gallery_thumbnails(kind)])
                         } else {
-                            Task::none()
+                            scroll
                         }
                     }
-                    ApplyOutcome::Failed(_) => {
+                    ApplyOutcome::Failed(err) => {
+                        self.record_provider_error(&err);
+                        if kind == GalleryKind::Search
+                            && err == ProviderError::Forbidden
+                            && let Some(ctx) = &mut self.similarity_context
+                            && ctx.scope == resp_scope
+                            && ctx.generation == resp_generation
+                        {
+                            ctx.denied = true;
+                        }
                         if self
                             .gallery(kind)
                             .page_in_flight
@@ -2260,17 +3203,32 @@ impl WalloraApp {
                 result,
             } => {
                 let current_scope = self.session.scope();
+                let offline = self.connectivity == CacheConnectivity::Offline;
                 let (target_generation, thumbnails) =
                     self.gallery_generation_and_thumbnails_mut(kind);
-                apply_thumbnail_loaded(
+                match apply_thumbnail_loaded(
                     &current_scope,
                     target_generation,
-                    generation,
-                    scope,
-                    id,
-                    result,
+                    ThumbnailDelivery {
+                        generation,
+                        scope,
+                        id,
+                        offline,
+                        result,
+                    },
                     thumbnails,
-                );
+                ) {
+                    ThumbnailApplyEffect::Loaded(ImageSource::Network) => {
+                        self.record_provider_ok();
+                    }
+                    ThumbnailApplyEffect::Failed(ImagePipelineError::Provider(err)) => {
+                        self.record_provider_error(&err);
+                    }
+                    ThumbnailApplyEffect::Ignored
+                    | ThumbnailApplyEffect::Loaded(ImageSource::Cache)
+                    | ThumbnailApplyEffect::CancelledOrScopeChanged
+                    | ThumbnailApplyEffect::Failed(_) => {}
+                }
                 Task::none()
             }
             Message::RetryThumbnail { kind, id } => {
@@ -2291,52 +3249,135 @@ impl WalloraApp {
                 self.open_wallhaven_url(action.hand_off().url);
                 Task::none()
             }
-            Message::WindowResized(size) => self.handle_window_resized(size),
-            Message::RuntimeGalleryKey(key) => match self.route {
-                Route::Home => self.apply_gallery_key(GalleryKind::Home, key),
-                Route::Search => {
-                    let focus_checks: Vec<Task<bool>> = self
-                        .search_input_ids
-                        .all()
-                        .into_iter()
-                        .map(operation::is_focused)
-                        .collect();
-                    Task::batch(focus_checks).collect().map(move |flags| {
-                        Message::SearchKeyFocusChecked {
-                            key,
-                            any_input_focused: flags.into_iter().any(|focused| focused),
-                        }
-                    })
+            Message::WindowResized(size) => {
+                let reflow =
+                    if size == Size::new(self.layout.window_width, self.layout.window_height) {
+                        Task::none()
+                    } else {
+                        self.handle_window_resized(size)
+                    };
+                Task::batch([reflow, self.query_window_maximized()])
+            }
+            Message::WindowRescaled(id) => iced::window::size(id).map(Message::WindowResized),
+            Message::WindowMaximizedChanged { id, maximized } => {
+                if self.window_id == Some(id) {
+                    self.window_maximized = maximized;
                 }
-                Route::Collections => operation::is_focused(
-                    self.collections_username_input_id.clone(),
-                )
-                .map(move |input_focused| Message::CollectionsKeyFocusChecked {
-                    key,
-                    input_focused,
-                }),
-                Route::Tag(_) => self.apply_gallery_key(GalleryKind::Tag, key),
-                Route::Uploader(_) => self.apply_gallery_key(GalleryKind::Uploader, key),
-                Route::Detail(_) | Route::Account | Route::Settings => Task::none(),
-            },
-            Message::SearchKeyFocusChecked {
-                key,
-                any_input_focused,
-            } => {
-                if !any_input_focused && self.route == Route::Search {
-                    self.apply_gallery_key(GalleryKind::Search, key)
+                Task::none()
+            }
+            Message::FocusNext => operation::focus_next().chain(iced::advanced::widget::operate(
+                crate::widgets::focus::reveal_focused(),
+            )),
+            Message::FocusPrevious => operation::focus_previous().chain(
+                iced::advanced::widget::operate(crate::widgets::focus::reveal_focused()),
+            ),
+            Message::FocusSearchShortcut => {
+                if self.detail.as_ref().is_some_and(|detail| {
+                    matches!(
+                        detail.download,
+                        DetailDownloadState::PickingLocation { .. }
+                            | DetailDownloadState::Downloading { .. }
+                    )
+                }) {
+                    return Task::none();
+                }
+                self.clear_overlay_and_draft();
+                let nav_task = if self.route != Route::Search {
+                    self.nav_stack.clear();
+                    self.clear_detail();
+                    let previous_route = std::mem::replace(&mut self.route, Route::Search);
+                    self.cancel_active_route_view_work(&previous_route);
+                    self.ensure_route_loaded(Route::Search)
+                } else {
+                    Task::none()
+                };
+                let focus_task = operation::focus(self.search_input_ids.query.clone());
+                if nav_task.units() == 0 {
+                    focus_task
+                } else {
+                    Task::batch([nav_task, focus_task])
+                }
+            }
+            Message::EscapePressed { captured } => {
+                if self.active_overlay.is_some() || self.search_filters_expanded {
+                    self.dismiss_active_overlay()
+                } else if !captured && matches!(self.route, Route::Detail(_)) {
+                    self.detail_back()
                 } else {
                     Task::none()
                 }
             }
-            Message::CollectionsKeyFocusChecked { key, input_focused } => {
-                if !input_focused && self.route == Route::Collections {
-                    self.apply_gallery_key(GalleryKind::Collections, key)
+            Message::ToggleCompactMenu => {
+                if !self.layout.show_settings_in_menu() {
+                    if self.active_overlay == Some(ActiveOverlay::CompactMenu) {
+                        self.dismiss_active_overlay()
+                    } else {
+                        Task::none()
+                    }
+                } else if self.active_overlay == Some(ActiveOverlay::CompactMenu) {
+                    self.dismiss_active_overlay()
+                } else {
+                    self.clear_overlay_and_draft();
+                    self.active_overlay = Some(ActiveOverlay::CompactMenu);
+                    self.overlay_trigger_focus_id =
+                        Some(self.header_ids.compact_menu_button.clone());
+                    operation::focus(self.header_ids.compact_menu_settings.clone())
+                }
+            }
+            Message::DismissOverlay => self.dismiss_active_overlay(),
+            Message::RuntimeGalleryKey(key) => {
+                if self.active_overlay.is_some() {
+                    return Task::none();
+                }
+                if matches!(self.route, Route::Detail(_)) {
+                    return match key {
+                        GridKey::Left => self.step_detail(-1),
+                        GridKey::Right => self.step_detail(1),
+                        _ => Task::none(),
+                    };
+                }
+                match self.active_gallery_kind() {
+                    Some(kind) => {
+                        let focus_id = self.gallery_focus_id(kind).clone();
+                        operation::is_focused(focus_id).map(move |gallery_focused| {
+                            Message::GalleryFocusChecked {
+                                kind,
+                                key,
+                                gallery_focused,
+                            }
+                        })
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::GalleryFocusChecked {
+                kind,
+                key,
+                gallery_focused,
+            } => {
+                if gallery_focused
+                    && self.active_overlay.is_none()
+                    && self.active_gallery_kind() == Some(kind)
+                {
+                    self.apply_gallery_key(kind, key)
                 } else {
                     Task::none()
                 }
             }
             Message::DetailBack => self.detail_back(),
+            Message::DetailStepPrev => self.step_detail(-1),
+            Message::DetailStepNext => self.step_detail(1),
+            Message::DetailToggleActualPixels => {
+                if matches!(self.route, Route::Detail(_)) {
+                    self.detail_actual_pixels = !self.detail_actual_pixels;
+                }
+                Task::none()
+            }
+            Message::DetailToggleWebTools => {
+                self.detail_web_tools_expanded = !self.detail_web_tools_expanded;
+                Task::none()
+            }
+            Message::DetailSearchColor(hex) => self.open_search_with_color(hex),
             Message::DetailRetryMetadata => self.retry_detail_metadata(),
             Message::DetailMetadataLoaded {
                 op_id,
@@ -2362,16 +3403,52 @@ impl WalloraApp {
                         .retire_changed_scope(&previous)
                         .unwrap_or_else(Task::none),
                     ScopedResponse::Ready(Ok(wallpaper)) => {
+                        self.record_provider_ok();
+                        self.cache_inspector_wallpaper(wallpaper.clone());
                         if let Some(detail) = &mut self.detail {
                             detail.metadata = DetailMetadataState::Loaded(Box::new(wallpaper));
                         }
                         self.spawn_detail_preview(false)
                     }
                     ScopedResponse::Ready(Err(error)) => {
+                        self.record_provider_error(&error);
                         if let Some(detail) = &mut self.detail {
                             let summary = detail.wallpaper().cloned();
                             detail.metadata = DetailMetadataState::Failed { summary, error };
                         }
+                        Task::none()
+                    }
+                }
+            }
+            Message::InspectorMetadataLoaded {
+                op_id,
+                scope,
+                id,
+                result,
+            } => {
+                let matches_in_flight =
+                    self.inspector_in_flight
+                        .as_ref()
+                        .is_some_and(|(active_id, op)| {
+                            *active_id == id && op.id == op_id && op.scope == scope
+                        });
+                if !matches_in_flight {
+                    return Task::none();
+                }
+                self.inspector_in_flight = None;
+                let previous = self.session.scope();
+                match self.session.handle_provider_result(&scope, *result) {
+                    ScopedResponse::Stale => Task::none(),
+                    ScopedResponse::Revoked(_) => self
+                        .retire_changed_scope(&previous)
+                        .unwrap_or_else(Task::none),
+                    ScopedResponse::Ready(Ok(wallpaper)) => {
+                        self.record_provider_ok();
+                        self.cache_inspector_wallpaper(wallpaper);
+                        Task::none()
+                    }
+                    ScopedResponse::Ready(Err(error)) => {
+                        self.record_provider_error(&error);
                         Task::none()
                     }
                 }
@@ -2402,14 +3479,23 @@ impl WalloraApp {
                 }
                 match result {
                     Ok(loaded) => {
+                        if loaded.source == ImageSource::Network {
+                            self.record_provider_ok();
+                        }
+                        let stale = loaded.stale || self.connectivity == CacheConnectivity::Offline;
+                        let blur_task = if !self.effective_reduce_motion() {
+                            self.spawn_blurred_backdrop_for_detail(loaded.handle.clone(), id)
+                        } else {
+                            Task::none()
+                        };
                         if let Some(detail) = &mut self.detail {
                             detail.preview = DetailPreviewState::Loaded {
                                 handle: loaded.handle,
-                                stale: loaded.stale,
+                                stale,
                                 fallback_used,
                             };
                         }
-                        Task::none()
+                        blur_task
                     }
                     Err(ImagePipelineError::Cancelled | ImagePipelineError::ScopeChanged) => {
                         if let Some(detail) = &mut self.detail {
@@ -2421,6 +3507,9 @@ impl WalloraApp {
                         self.spawn_detail_preview(true)
                     }
                     Err(err) => {
+                        if let ImagePipelineError::Provider(provider_err) = &err {
+                            self.record_provider_error(provider_err);
+                        }
                         if let Some(detail) = &mut self.detail {
                             detail.preview = DetailPreviewState::Failed {
                                 message: thumbnail_error_message(&err),
@@ -2430,6 +3519,20 @@ impl WalloraApp {
                     }
                 }
             }
+            Message::DetailBackdropBlurReady {
+                op_id: _,
+                scope,
+                id,
+                handle,
+            } => {
+                if scope == self.session.scope()
+                    && let Some(detail) = &mut self.detail
+                    && detail.wallpaper_id == id
+                {
+                    detail.blurred_backdrop = Some(handle);
+                }
+                Task::none()
+            }
             Message::DetailRetryPreview => self.spawn_detail_preview(false),
             Message::DetailSelectTag { id, name } => self.open_tag_route(id, Some(name)),
             Message::DetailSelectUploader(username) => self.open_uploader_route(&username),
@@ -2437,11 +3540,30 @@ impl WalloraApp {
                 let query = QueryToken::like(id.as_str())
                     .map(|token| token.render())
                     .unwrap_or_else(|_| format!("like:{}", id.as_str()));
-                self.open_search_with_query(query)
+                let task = self.open_search_with_query(query);
+                self.similarity_context = Some(SimilarityContext {
+                    wallpaper_id: id,
+                    scope: self.session.scope(),
+                    generation: self.search.controller.generation(),
+                    denied: false,
+                });
+                task
+            }
+            Message::SearchOpenSimilarWallpaperHandOff(id) => {
+                match DetailUnsupportedAction::ImageSimilar.wallpaper_url(&id) {
+                    Ok(url) => self.open_wallhaven_url(&url),
+                    Err(err) => {
+                        self.session.set_notice(Some(SessionNotice::warning(err)));
+                    }
+                }
+                Task::none()
             }
             Message::DetailCopyLink { target, url } => {
+                let notice = format!("Copied {} to clipboard.", target.label());
                 if let Some(detail) = &mut self.detail {
-                    detail.copy_feedback = Some(format!("Copied {} to clipboard.", target.label()));
+                    detail.copy_feedback = Some(notice.clone());
+                } else {
+                    self.toast = Some((HudLevel::Info, notice));
                 }
                 iced::clipboard::write(url)
             }
@@ -2467,7 +3589,7 @@ impl WalloraApp {
                 }
                 Task::none()
             }
-            Message::DetailDownloadOriginal => self.start_detail_save_dialog(),
+            Message::DetailDownloadOriginal => self.start_detail_or_inspector_save_dialog(),
             Message::DetailSavePathPicked {
                 op_id,
                 scope,
@@ -2524,23 +3646,38 @@ impl WalloraApp {
                 }
                 if let Some(detail) = &mut self.detail {
                     detail.download = match result {
-                        Ok(outcome) => DetailDownloadState::Saved {
-                            path: outcome.path,
-                            bytes_written: outcome.bytes_written,
-                            collision_renamed: outcome.collision_renamed,
-                        },
+                        Ok(outcome) => {
+                            self.toast =
+                                Some((HudLevel::Info, format!("Saved {}", outcome.path.display())));
+                            DetailDownloadState::Saved {
+                                path: outcome.path,
+                                bytes_written: outcome.bytes_written,
+                                collision_renamed: outcome.collision_renamed,
+                            }
+                        }
                         Err(DownloadError::Cancelled { .. }) => DetailDownloadState::Idle,
-                        Err(err) => DetailDownloadState::Failed {
-                            message: err.user_message(),
-                            part_path: err.part_path().map(PathBuf::from),
-                        },
+                        Err(err) => {
+                            let msg = err.user_message();
+                            self.toast = Some((HudLevel::Error, msg.clone()));
+                            DetailDownloadState::Failed {
+                                message: msg,
+                                part_path: err.part_path().map(PathBuf::from),
+                            }
+                        }
                     };
+                    if matches!(self.route, Route::Detail(_)) {
+                        return operation::focus(self.detail_save_focus_id.clone());
+                    }
                 }
                 Task::none()
             }
             Message::DetailCancelDownload => {
                 self.cancel_detail_download();
-                Task::none()
+                if matches!(self.route, Route::Detail(_)) {
+                    operation::focus(self.detail_save_focus_id.clone())
+                } else {
+                    Task::none()
+                }
             }
             Message::DetailOpenFavoriteHandOff => {
                 if let Some(detail) = &self.detail {
@@ -2607,7 +3744,20 @@ impl WalloraApp {
                     CollectionListOutcome::Revoked(_) => self
                         .retire_changed_scope(&previous)
                         .unwrap_or_else(Task::none),
-                    CollectionListOutcome::Applied { .. } | CollectionListOutcome::Failed(_) => {
+                    CollectionListOutcome::Applied { .. } => {
+                        self.record_provider_ok();
+                        if self
+                            .collections
+                            .list_in_flight
+                            .as_ref()
+                            .is_some_and(|op| op.generation == resp_gen && op.scope == resp_scope)
+                        {
+                            self.collections.list_in_flight = None;
+                        }
+                        Task::none()
+                    }
+                    CollectionListOutcome::Failed(err) => {
+                        self.record_provider_error(&err);
                         if self
                             .collections
                             .list_in_flight
@@ -2660,6 +3810,12 @@ impl WalloraApp {
                         .retire_changed_scope(&previous)
                         .unwrap_or_else(Task::none),
                     ApplyOutcome::Applied { .. } => {
+                        self.record_provider_ok();
+                        let scroll = if resp_page == 1 {
+                            self.prune_gallery_after_page_one(GalleryKind::Collections)
+                        } else {
+                            Task::none()
+                        };
                         if self.collections.page_in_flight.as_ref().is_some_and(|op| {
                             op.generation == resp_generation
                                 && op.scope == resp_scope
@@ -2668,12 +3824,16 @@ impl WalloraApp {
                             self.collections.page_in_flight = None;
                         }
                         if self.active_gallery_kind() == Some(GalleryKind::Collections) {
-                            self.sync_gallery_thumbnails(GalleryKind::Collections)
+                            Task::batch([
+                                scroll,
+                                self.sync_gallery_thumbnails(GalleryKind::Collections),
+                            ])
                         } else {
-                            Task::none()
+                            scroll
                         }
                     }
-                    ApplyOutcome::Failed(_) => {
+                    ApplyOutcome::Failed(err) => {
+                        self.record_provider_error(&err);
                         if self.collections.page_in_flight.as_ref().is_some_and(|op| {
                             op.generation == resp_generation
                                 && op.scope == resp_scope
@@ -2718,7 +3878,19 @@ impl WalloraApp {
                     TagMetadataOutcome::Revoked(_) => self
                         .retire_changed_scope(&previous)
                         .unwrap_or_else(Task::none),
-                    TagMetadataOutcome::Applied | TagMetadataOutcome::Failed(_) => {
+                    TagMetadataOutcome::Applied => {
+                        self.record_provider_ok();
+                        if self.tag.metadata_in_flight.as_ref().is_some_and(|op| {
+                            op.generation == resp_gen
+                                && op.scope == resp_scope
+                                && op.tag_id == resp_tag_id
+                        }) {
+                            self.tag.metadata_in_flight = None;
+                        }
+                        Task::none()
+                    }
+                    TagMetadataOutcome::Failed(err) => {
+                        self.record_provider_error(&err);
                         if self.tag.metadata_in_flight.as_ref().is_some_and(|op| {
                             op.generation == resp_gen
                                 && op.scope == resp_scope
@@ -2746,6 +3918,12 @@ impl WalloraApp {
                         .retire_changed_scope(&previous)
                         .unwrap_or_else(Task::none),
                     ApplyOutcome::Applied { .. } => {
+                        self.record_provider_ok();
+                        let scroll = if resp_page == 1 {
+                            self.prune_gallery_after_page_one(GalleryKind::Tag)
+                        } else {
+                            Task::none()
+                        };
                         if self.tag.page_in_flight.as_ref().is_some_and(|op| {
                             op.generation == resp_gen
                                 && op.scope == resp_scope
@@ -2754,12 +3932,13 @@ impl WalloraApp {
                             self.tag.page_in_flight = None;
                         }
                         if self.active_gallery_kind() == Some(GalleryKind::Tag) {
-                            self.sync_gallery_thumbnails(GalleryKind::Tag)
+                            Task::batch([scroll, self.sync_gallery_thumbnails(GalleryKind::Tag)])
                         } else {
-                            Task::none()
+                            scroll
                         }
                     }
-                    ApplyOutcome::Failed(_) => {
+                    ApplyOutcome::Failed(err) => {
+                        self.record_provider_error(&err);
                         if self.tag.page_in_flight.as_ref().is_some_and(|op| {
                             op.generation == resp_gen
                                 && op.scope == resp_scope
@@ -2821,6 +4000,12 @@ impl WalloraApp {
                         .retire_changed_scope(&previous)
                         .unwrap_or_else(Task::none),
                     ApplyOutcome::Applied { .. } => {
+                        self.record_provider_ok();
+                        let scroll = if resp_page == 1 {
+                            self.prune_gallery_after_page_one(GalleryKind::Uploader)
+                        } else {
+                            Task::none()
+                        };
                         if self.uploader.page_in_flight.as_ref().is_some_and(|op| {
                             op.generation == resp_gen
                                 && op.scope == resp_scope
@@ -2829,12 +4014,16 @@ impl WalloraApp {
                             self.uploader.page_in_flight = None;
                         }
                         if self.active_gallery_kind() == Some(GalleryKind::Uploader) {
-                            self.sync_gallery_thumbnails(GalleryKind::Uploader)
+                            Task::batch([
+                                scroll,
+                                self.sync_gallery_thumbnails(GalleryKind::Uploader),
+                            ])
                         } else {
-                            Task::none()
+                            scroll
                         }
                     }
-                    ApplyOutcome::Failed(_) => {
+                    ApplyOutcome::Failed(err) => {
+                        self.record_provider_error(&err);
                         if self.uploader.page_in_flight.as_ref().is_some_and(|op| {
                             op.generation == resp_gen
                                 && op.scope == resp_scope
@@ -2911,6 +4100,244 @@ impl WalloraApp {
                 }
                 Task::none()
             }
+            Message::WindowOpened(id) => {
+                self.window_id = Some(id);
+                let mode = self.ui_prefs.backdrop_mode;
+                Task::batch([
+                    iced::window::run(id, move |w| wallora_windows::apply_window_vibrancy(w, mode))
+                        .map(Message::WindowVibrancyApplied),
+                    iced::window::size(id).map(Message::WindowResized),
+                ])
+            }
+            Message::WindowVibrancyApplied(ok) => {
+                self.vibrancy_active = ok;
+                Task::none()
+            }
+            Message::WindowCloseRequested => {
+                self.window_id.map_or_else(Task::none, iced::window::close)
+            }
+            Message::WindowMinimizeRequested => self
+                .window_id
+                .map_or_else(Task::none, |id| iced::window::minimize(id, true)),
+            Message::WindowToggleMaximizeRequested => {
+                self.window_id.map_or_else(Task::none, |id| {
+                    iced::window::toggle_maximize(id).chain(self.query_window_maximized())
+                })
+            }
+            Message::WindowDragStart => self.window_id.map_or_else(Task::none, iced::window::drag),
+            Message::WindowDragResize(dir) => self
+                .window_id
+                .filter(|_| !self.window_maximized)
+                .map_or_else(Task::none, |id| iced::window::drag_resize(id, dir)),
+            Message::TrafficLightsHover(hovered) => {
+                self.traffic_lights_hovered = hovered;
+                Task::none()
+            }
+            Message::ToggleSidebar => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+                let size = Size::new(self.layout.window_width, self.layout.window_height);
+                self.handle_window_resized(size)
+            }
+            Message::ToggleInspector => {
+                let mut prefs = self.ui_prefs.clone();
+                prefs.inspector_open = !prefs.inspector_open;
+                self.save_ui_prefs(prefs);
+                let size = Size::new(self.layout.window_width, self.layout.window_height);
+                self.handle_window_resized(size)
+            }
+            Message::SetTileTargetWidth(width_px) => self.update_tile_width(width_px),
+            Message::AdjustTileTargetWidth(delta) => {
+                let next = (i32::from(self.ui_prefs.tile_target_width_px) + i32::from(delta)).clamp(
+                    i32::from(MIN_TILE_TARGET_WIDTH_PX),
+                    i32::from(MAX_TILE_TARGET_WIDTH_PX),
+                ) as u16;
+                self.update_tile_width(next)
+            }
+            Message::ToggleTileFitMode => {
+                let mut prefs = self.ui_prefs.clone();
+                prefs.tile_fit_cover = !prefs.tile_fit_cover;
+                self.save_ui_prefs(prefs);
+                Task::none()
+            }
+            Message::ToggleAlwaysShowMeta(enabled) => {
+                let mut prefs = self.ui_prefs.clone();
+                prefs.always_show_tile_meta = enabled;
+                self.save_ui_prefs(prefs);
+                Task::none()
+            }
+            Message::SetUiScalePercent(pct) => self.update_ui_scale(pct),
+            Message::AdjustUiScalePercent(delta) => {
+                let pct = self.ui_prefs.ui_scale_percent.saturating_add_signed(delta);
+                let task = self.update_ui_scale(pct);
+                self.toast = Some((
+                    HudLevel::Info,
+                    format!("Interface scale {}%", self.ui_prefs.ui_scale_percent),
+                ));
+                task
+            }
+            Message::ResetUiScale => {
+                let task = self.update_ui_scale(wallora_core::domain::DEFAULT_UI_SCALE_PERCENT);
+                self.toast = Some((HudLevel::Info, "Interface scale reset to 100%".to_string()));
+                task
+            }
+            Message::SetBackdropMode(mode) => {
+                let mut prefs = self.ui_prefs.clone();
+                prefs.backdrop_mode = mode;
+                self.save_ui_prefs(prefs);
+                if mode == BackdropMode::Solid {
+                    self.vibrancy_active = false;
+                }
+                if let Some(id) = self.window_id {
+                    iced::window::run(id, move |w| wallora_windows::apply_window_vibrancy(w, mode))
+                        .map(Message::WindowVibrancyApplied)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ToggleReduceMotion(enabled) => {
+                let mut prefs = self.ui_prefs.clone();
+                prefs.reduce_motion = Some(enabled);
+                self.save_ui_prefs(prefs);
+                Task::none()
+            }
+            Message::ResetReduceMotionToSystem => {
+                let mut prefs = self.ui_prefs.clone();
+                prefs.reduce_motion = None;
+                self.save_ui_prefs(prefs);
+                Task::none()
+            }
+            Message::ToggleMacosTrafficLights(enabled) => {
+                let changed = self.ui_prefs.macos_traffic_lights != enabled;
+                let mut prefs = self.ui_prefs.clone();
+                prefs.macos_traffic_lights = enabled;
+                self.save_ui_prefs(prefs);
+                let layout = self.handle_window_resized(Size::new(
+                    self.layout.window_width,
+                    self.layout.window_height,
+                ));
+                if changed && let Some(id) = self.window_id {
+                    Task::batch([layout, iced::window::toggle_decorations(id)])
+                } else {
+                    layout
+                }
+            }
+            Message::CopyDiagnosticPath(path) => {
+                self.toast = Some((HudLevel::Info, format!("Copied path: {path}")));
+                iced::clipboard::write(path)
+            }
+            Message::OpenSpotlight => {
+                if self.active_overlay == Some(ActiveOverlay::Spotlight) {
+                    self.dismiss_active_overlay()
+                } else {
+                    self.clear_overlay_and_draft();
+                    self.active_overlay = Some(ActiveOverlay::Spotlight);
+                    self.overlay_trigger_focus_id = Some(self.header_ids.spotlight_button.clone());
+                    self.spotlight_query = self.search_query_input.clone();
+                    operation::focus(self.spotlight_input_id.clone())
+                }
+            }
+            Message::SpotlightQueryChanged(query) => {
+                self.spotlight_query = query;
+                Task::none()
+            }
+            Message::SpotlightInsertToken(token) => {
+                if self.spotlight_query.trim().is_empty() {
+                    self.spotlight_query = token.to_string();
+                } else if !self.spotlight_query.ends_with(' ') {
+                    self.spotlight_query.push(' ');
+                    self.spotlight_query.push_str(token);
+                } else {
+                    self.spotlight_query.push_str(token);
+                }
+                operation::focus(self.spotlight_input_id.clone())
+            }
+            Message::SpotlightSubmit => {
+                let query = self.spotlight_query.trim().to_string();
+                self.clear_overlay_and_draft();
+                self.open_search_with_query(query)
+            }
+            Message::OpenShortcutHelp => {
+                if self.active_overlay == Some(ActiveOverlay::ShortcutHelp) {
+                    self.dismiss_active_overlay()
+                } else {
+                    self.clear_overlay_and_draft();
+                    self.active_overlay = Some(ActiveOverlay::ShortcutHelp);
+                    self.overlay_trigger_focus_id =
+                        Some(self.header_ids.shortcut_help_button.clone());
+                    operation::focus(self.shortcut_help_close_id.clone())
+                }
+            }
+            Message::ToggleWallhavenHub => {
+                if self.active_overlay == Some(ActiveOverlay::WallhavenHub) {
+                    self.dismiss_active_overlay()
+                } else {
+                    self.clear_overlay_and_draft();
+                    self.active_overlay = Some(ActiveOverlay::WallhavenHub);
+                    self.overlay_trigger_focus_id =
+                        Some(self.header_ids.wallhaven_hub_button.clone());
+                    operation::focus(self.wallhaven_hub_close_id.clone())
+                }
+            }
+            Message::DismissNotice => {
+                self.session.set_notice(None);
+                Task::none()
+            }
+            Message::DismissToast => {
+                self.toast = None;
+                Task::none()
+            }
+            Message::AnimationTick(now) => {
+                self.hover_anim_now = now;
+                Task::none()
+            }
+            Message::SearchPresetResolution(val) => {
+                if let Some(draft) = &mut self.search_filters_draft {
+                    draft.resolutions_input = toggle_comma_token(&draft.resolutions_input, &val);
+                    draft.error = None;
+                }
+                Task::none()
+            }
+            Message::SearchPresetRatio(val) => {
+                if let Some(draft) = &mut self.search_filters_draft {
+                    draft.ratios_input = toggle_comma_token(&draft.ratios_input, &val);
+                    draft.error = None;
+                }
+                Task::none()
+            }
+            Message::SearchPresetColor(hex) => {
+                if let Some(draft) = &mut self.search_filters_draft {
+                    let current = draft
+                        .colors_input
+                        .trim()
+                        .trim_start_matches('#')
+                        .to_ascii_lowercase();
+                    let next = hex.trim().trim_start_matches('#').to_ascii_lowercase();
+                    if current == next {
+                        draft.colors_input.clear();
+                    } else {
+                        draft.colors_input = format!("#{next}");
+                    }
+                    draft.error = None;
+                }
+                Task::none()
+            }
+            Message::SearchRemoveAtleast => {
+                self.search_atleast_input.clear();
+                self.submit_search()
+            }
+            Message::SearchRemoveResolution(val) => {
+                self.search_resolutions_input =
+                    remove_comma_token(&self.search_resolutions_input, &val);
+                self.submit_search()
+            }
+            Message::SearchRemoveRatio(val) => {
+                self.search_ratios_input = remove_comma_token(&self.search_ratios_input, &val);
+                self.submit_search()
+            }
+            Message::SearchRemoveColor => {
+                self.search_colors_input.clear();
+                self.submit_search()
+            }
         }
     }
 
@@ -2943,6 +4370,19 @@ impl WalloraApp {
         return_to: GalleryKind,
     ) -> Task<Message> {
         self.clear_detail();
+        self.inspector_in_flight = None;
+        self.detail_actual_pixels = false;
+        let thumb_handle = match return_to {
+            GalleryKind::Home => self.home.thumbnail_state(&id),
+            GalleryKind::Search => self.search.thumbnail_state(&id),
+            GalleryKind::Collections => self.collections.thumbnail_state(&id),
+            GalleryKind::Tag => self.tag.thumbnail_state(&id),
+            GalleryKind::Uploader => self.uploader.thumbnail_state(&id),
+        };
+        let warm_thumb = match thumb_handle {
+            ThumbnailViewState::Loaded { handle, .. } => Some(handle.clone()),
+            _ => None,
+        };
         match return_to {
             GalleryKind::Home => self.home.cancel_in_flight_thumbnails(),
             GalleryKind::Search => self.search.cancel_in_flight_thumbnails(),
@@ -2953,9 +4393,9 @@ impl WalloraApp {
         self.route = Route::Detail(id.clone());
         let op_id = self.allocate_op_id();
         let scope = self.session.scope();
-        let (task, handle) = self.spawn_wallpaper_fetch(id.clone(), op_id, scope);
+        let (fetch_task, handle) = self.spawn_wallpaper_fetch(id.clone(), op_id, scope);
         self.detail = Some(DetailState {
-            wallpaper_id: id,
+            wallpaper_id: id.clone(),
             return_to,
             metadata: DetailMetadataState::Loading {
                 summary,
@@ -2963,10 +4403,263 @@ impl WalloraApp {
                 handle: handle.abort_on_drop(),
             },
             preview: DetailPreviewState::Idle,
+            blurred_backdrop: None,
+            blur_handle: None,
             download: DetailDownloadState::Idle,
             copy_feedback: None,
         });
+        if !self.effective_reduce_motion()
+            && let Some(thumb) = warm_thumb
+        {
+            let blur_task = self.spawn_blurred_backdrop_for_detail(thumb, id);
+            Task::batch([fetch_task, blur_task])
+        } else {
+            fetch_task
+        }
+    }
+
+    fn step_detail(&mut self, delta: isize) -> Task<Message> {
+        let (return_to, active_id, busy_download) = match &self.detail {
+            Some(detail) => (
+                detail.return_to,
+                detail.wallpaper_id.clone(),
+                matches!(
+                    detail.download,
+                    DetailDownloadState::PickingLocation { .. }
+                        | DetailDownloadState::Downloading { .. }
+                ),
+            ),
+            None => return Task::none(),
+        };
+        if !matches!(self.route, Route::Detail(_)) || busy_download {
+            return Task::none();
+        }
+        let items = self.gallery_items(return_to);
+        let Some(pos) = items.iter().position(|w| w.id == active_id) else {
+            return Task::none();
+        };
+        let Some(next_idx) = pos.checked_add_signed(delta) else {
+            return Task::none();
+        };
+        let Some(next_wp) = items.get(next_idx).cloned() else {
+            return Task::none();
+        };
+        self.set_gallery_selected(return_to, Some(next_idx));
+        self.open_detail(next_wp.id.clone(), Some(next_wp), return_to)
+    }
+
+    fn spawn_blurred_backdrop_for_detail(
+        &mut self,
+        source_handle: iced_image::Handle,
+        id: WallpaperId,
+    ) -> Task<Message> {
+        let op_id = self.allocate_op_id();
+        let scope = self.session.scope();
+        let msg_scope = scope.clone();
+        let msg_id = id.clone();
+        let (task, handle) = Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || build_blurred_backdrop(&source_handle))
+                    .await
+                    .ok()
+                    .flatten()
+            },
+            |opt| opt,
+        )
+        .then(move |opt| match opt {
+            Some(handle) => Task::done(Message::DetailBackdropBlurReady {
+                op_id,
+                scope: msg_scope.clone(),
+                id: msg_id.clone(),
+                handle,
+            }),
+            None => Task::none(),
+        })
+        .abortable();
+
+        if let Some(detail) = &mut self.detail {
+            if let Some(old) = detail.blur_handle.take() {
+                old.abort();
+            }
+            detail.blur_handle = Some(handle.abort_on_drop());
+        }
         task
+    }
+
+    fn cache_inspector_wallpaper(&mut self, wallpaper: Wallpaper) {
+        if self.inspector_cache.len() >= 64 && !self.inspector_cache.contains_key(&wallpaper.id) {
+            self.inspector_cache.clear();
+        }
+        self.inspector_cache.insert(wallpaper.id.clone(), wallpaper);
+    }
+
+    fn inspector_visible(&self, kind: GalleryKind) -> bool {
+        self.layout.inspector_docked && self.active_gallery_kind() == Some(kind)
+    }
+
+    fn maybe_spawn_inspector_fetch(&mut self, kind: GalleryKind) -> Task<Message> {
+        if !self.inspector_visible(kind) {
+            return Task::none();
+        }
+        let Some(idx) = self.gallery_selected(kind) else {
+            return Task::none();
+        };
+        let Some(id) = self.gallery_items(kind).get(idx).map(|w| w.id.clone()) else {
+            return Task::none();
+        };
+        if self.inspector_cache.contains_key(&id) {
+            return Task::none();
+        }
+        let scope = self.session.scope();
+        if self
+            .inspector_in_flight
+            .as_ref()
+            .is_some_and(|(active_id, op)| *active_id == id && op.scope == scope)
+        {
+            return Task::none();
+        }
+        if let Some((_, old)) = self.inspector_in_flight.take() {
+            old.handle.abort();
+        }
+        let op_id = self.allocate_op_id();
+        let client = Arc::clone(&self.client);
+        let msg_scope = scope.clone();
+        let msg_id = id.clone();
+        let fetch_id = id.clone();
+        let (task, handle) = Task::perform(
+            async move { client.wallpaper(fetch_id, scope).await },
+            move |result| Message::InspectorMetadataLoaded {
+                op_id,
+                scope: msg_scope,
+                id: msg_id,
+                result: Box::new(result),
+            },
+        )
+        .abortable();
+        self.inspector_in_flight = Some((
+            id,
+            InFlight {
+                id: op_id,
+                scope: self.session.scope(),
+                handle: handle.abort_on_drop(),
+            },
+        ));
+        task
+    }
+
+    fn save_ui_prefs(&mut self, next: UiPreferences) {
+        let sanitized = next.sanitized();
+        match self.session.update_ui_preferences(sanitized.clone()) {
+            Ok(saved) => self.ui_prefs = saved,
+            Err(err) => {
+                tracing::warn!(reason = %err, "failed to persist UI preferences");
+                self.ui_prefs = sanitized;
+            }
+        }
+    }
+
+    fn update_ui_scale(&mut self, percent: u16) -> Task<Message> {
+        let percent = percent.clamp(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT);
+        if percent == self.ui_prefs.ui_scale_percent {
+            return Task::none();
+        }
+        let previous_scale = self.scale_factor();
+        let mut prefs = self.ui_prefs.clone();
+        prefs.ui_scale_percent = percent;
+        self.save_ui_prefs(prefs);
+        // The OS client area stays the same. Iced divides it by the new app scale.
+        let ratio = previous_scale / self.scale_factor();
+        let reflow = self.handle_window_resized(Size::new(
+            self.layout.window_width * ratio,
+            self.layout.window_height * ratio,
+        ));
+        if let Some(id) = self.window_id {
+            // Confirm the viewport after Iced synchronizes the new scale. A native
+            // resize and the scale message can arrive in the same event batch.
+            Task::batch([reflow, iced::window::size(id).map(Message::WindowResized)])
+        } else {
+            reflow
+        }
+    }
+
+    fn update_tile_width(&mut self, width_px: u16) -> Task<Message> {
+        let mut prefs = self.ui_prefs.clone();
+        prefs.tile_target_width_px =
+            width_px.clamp(MIN_TILE_TARGET_WIDTH_PX, MAX_TILE_TARGET_WIDTH_PX);
+        self.save_ui_prefs(prefs);
+        let size = Size::new(self.layout.window_width, self.layout.window_height);
+        self.handle_window_resized(size)
+    }
+
+    fn open_search_with_color(&mut self, hex: String) -> Task<Message> {
+        self.clear_overlay_and_draft();
+        self.nav_stack.clear();
+        self.clear_detail();
+        self.similarity_context = None;
+        self.route = Route::Search;
+        let normalized = hex.trim().trim_start_matches('#').to_ascii_lowercase();
+        let defaults = self.session.browse_defaults();
+        let mut filters = DiscoveryFilters::from_defaults(&defaults);
+        self.search_query_input.clear();
+        self.search_atleast_input.clear();
+        self.search_resolutions_input = format_resolutions(&defaults.resolutions);
+        self.search_ratios_input = format_ratios(&defaults.aspect_ratios);
+        if let Ok(parsed) = parse_color_input(&normalized) {
+            filters.colors = parsed.clone();
+            self.search_colors_input = parsed.map_or_else(String::new, |c| format!("#{c}"));
+        } else {
+            self.search_colors_input.clear();
+        }
+        self.search_filter_error = None;
+        let terms_req = self.search.controller.set_terms(SearchTerms::default());
+        let filters_req = self.search.controller.set_filters(filters);
+        let req = filters_req
+            .or(terms_req)
+            .unwrap_or_else(|| self.search.controller.refresh());
+        self.reload_gallery(GalleryKind::Search, req)
+    }
+
+    fn start_detail_or_inspector_save_dialog(&mut self) -> Task<Message> {
+        if !matches!(self.route, Route::Detail(_)) {
+            let Some(kind) = self.active_gallery_kind() else {
+                return Task::none();
+            };
+            let Some(idx) = self.gallery_selected(kind) else {
+                return Task::none();
+            };
+            let Some(summary) = self.gallery_items(kind).get(idx).cloned() else {
+                return Task::none();
+            };
+            let busy = self.detail.as_ref().is_some_and(|d| {
+                matches!(
+                    d.download,
+                    DetailDownloadState::PickingLocation { .. }
+                        | DetailDownloadState::Downloading { .. }
+                )
+            });
+            if busy {
+                return Task::none();
+            }
+            let wallpaper = self
+                .inspector_cache
+                .get(&summary.id)
+                .cloned()
+                .unwrap_or(summary);
+            if wallpaper.path.is_empty() {
+                return Task::none();
+            }
+            self.detail = Some(DetailState {
+                wallpaper_id: wallpaper.id.clone(),
+                return_to: kind,
+                metadata: DetailMetadataState::Loaded(Box::new(wallpaper)),
+                preview: DetailPreviewState::Idle,
+                blurred_backdrop: None,
+                blur_handle: None,
+                download: DetailDownloadState::Idle,
+                copy_feedback: None,
+            });
+        }
+        self.start_detail_save_dialog()
     }
 
     fn open_tag_route(&mut self, tag_id: u64, hint_name: Option<String>) -> Task<Message> {
@@ -3007,25 +4700,39 @@ impl WalloraApp {
     }
 
     fn restore_gallery_view(&mut self, kind: GalleryKind) -> Task<Message> {
+        self.sync_selection_by_id(kind);
+        let items_empty = self.gallery_items(kind).is_empty();
+        let is_failed = self.gallery_is_failed(kind);
         let scroll_y = self.gallery_metrics(kind).scroll_y;
-        let scroll_task = if scroll_y > 0.0 {
-            operation::scroll_to(
+        let focus_target = if !items_empty {
+            self.gallery_focus_id(kind).clone()
+        } else if is_failed {
+            self.gallery_retry_focus_id(kind).clone()
+        } else {
+            match kind {
+                GalleryKind::Search => self.search_input_ids.query.clone(),
+                GalleryKind::Collections => self.collections_username_input_id.clone(),
+                _ => self.gallery_focus_id(kind).clone(),
+            }
+        };
+        let focus_task = operation::focus(focus_target);
+        let scroll_and_focus = if scroll_y > 0.0 {
+            let scroll_task = operation::scroll_to(
                 self.gallery_scrollable_id(kind).clone(),
                 AbsoluteOffset {
                     x: Some(0.0),
                     y: Some(scroll_y),
                 },
-            )
+            );
+            Task::chain(scroll_task, focus_task)
         } else {
-            Task::none()
+            focus_task
         };
         let thumb_task = self.sync_gallery_thumbnails(kind);
-        if scroll_task.units() == 0 {
-            thumb_task
-        } else if thumb_task.units() == 0 {
-            scroll_task
+        if thumb_task.units() == 0 {
+            scroll_and_focus
         } else {
-            Task::batch([scroll_task, thumb_task])
+            Task::batch([scroll_and_focus, thumb_task])
         }
     }
 
@@ -3199,8 +4906,10 @@ impl WalloraApp {
     }
 
     fn open_search_with_query(&mut self, query: String) -> Task<Message> {
+        self.clear_overlay_and_draft();
         self.nav_stack.clear();
         self.clear_detail();
+        self.similarity_context = None;
         self.route = Route::Search;
         let defaults = self.session.browse_defaults();
         let default_filters = DiscoveryFilters::from_defaults(&defaults);
@@ -3287,7 +4996,11 @@ impl WalloraApp {
             if let Some(detail) = &mut self.detail {
                 detail.download = DetailDownloadState::Idle;
             }
-            return Task::none();
+            return if matches!(self.route, Route::Detail(_)) {
+                operation::focus(self.detail_save_focus_id.clone())
+            } else {
+                Task::none()
+            };
         };
 
         let request = {
@@ -3306,7 +5019,11 @@ impl WalloraApp {
                             part_path: err.part_path().map(PathBuf::from),
                         };
                     }
-                    return Task::none();
+                    return if matches!(self.route, Route::Detail(_)) {
+                        operation::focus(self.detail_save_focus_id.clone())
+                    } else {
+                        Task::none()
+                    };
                 }
             }
         };
@@ -3391,21 +5108,32 @@ impl WalloraApp {
         }
     }
 
+    fn query_window_maximized(&self) -> Task<Message> {
+        self.window_id.map_or_else(Task::none, |id| {
+            iced::window::is_maximized(id)
+                .map(move |maximized| Message::WindowMaximizedChanged { id, maximized })
+        })
+    }
+
     fn handle_window_resized(&mut self, size: Size) -> Task<Message> {
-        self.home.metrics.set_window_size(size.width, size.height);
-        self.search.metrics.set_window_size(size.width, size.height);
-        self.collections.metrics.set_window_size(
-            (size.width - COLLECTIONS_SIDEBAR_WIDTH - 16.0).max(320.0),
-            size.height,
-        );
-        self.tag.metrics.set_window_size(size.width, size.height);
-        self.uploader
-            .metrics
-            .set_window_size(size.width, size.height);
-        match self.active_gallery_kind() {
-            Some(kind) => self.sync_gallery_thumbnails(kind),
-            None => Task::none(),
+        let was_docked = self.layout.inspector_docked;
+        let menu_was_open = self.active_overlay == Some(ActiveOverlay::CompactMenu);
+        self.apply_layout_metrics(size);
+        if !self.layout.inspector_docked {
+            self.inspector_in_flight = None;
         }
+        let mut tasks = Vec::new();
+        if menu_was_open && self.active_overlay.is_none() {
+            tasks.push(operation::focus(self.header_ids.settings.clone()));
+        }
+        if let Some(kind) = self.active_gallery_kind() {
+            tasks.push(self.clamp_gallery_scroll(kind));
+            tasks.push(self.sync_gallery_thumbnails(kind));
+            if !was_docked && self.inspector_visible(kind) {
+                tasks.push(self.maybe_spawn_inspector_fetch(kind));
+            }
+        }
+        Task::batch(tasks)
     }
 
     fn apply_gallery_key(&mut self, kind: GalleryKind, key: GridKey) -> Task<Message> {
@@ -3454,24 +5182,33 @@ impl WalloraApp {
             tasks.push(next_task);
         }
 
+        let insp_task = self.maybe_spawn_inspector_fetch(kind);
+        if insp_task.units() > 0 {
+            tasks.push(insp_task);
+        }
+
         Task::batch(tasks)
     }
 
     fn apply_search_filters(&mut self, filters: DiscoveryFilters) -> Task<Message> {
+        self.similarity_context = None;
         match self.search.controller.set_filters(filters) {
             Some(req) => self.reload_gallery(GalleryKind::Search, req),
             None => Task::none(),
         }
     }
 
-    fn parse_search_filter_inputs(
-        &self,
+    fn parse_search_filter_inputs_from(
         base: &DiscoveryFilters,
+        atleast_input: &str,
+        resolutions_input: &str,
+        ratios_input: &str,
+        colors_input: &str,
     ) -> Result<DiscoveryFilters, String> {
-        let atleast = parse_atleast_input(&self.search_atleast_input)?;
-        let resolutions = parse_resolutions_input(&self.search_resolutions_input)?;
-        let ratios = parse_ratios_input(&self.search_ratios_input)?;
-        let colors = parse_color_input(&self.search_colors_input)?;
+        let atleast = parse_atleast_input(atleast_input)?;
+        let resolutions = parse_resolutions_input(resolutions_input)?;
+        let ratios = parse_ratios_input(ratios_input)?;
+        let colors = parse_color_input(colors_input)?;
         Ok(DiscoveryFilters {
             atleast,
             resolutions,
@@ -3481,9 +5218,70 @@ impl WalloraApp {
         })
     }
 
+    fn apply_search_filters_draft(&mut self) -> Task<Message> {
+        let Some(draft) = self.search_filters_draft.as_ref() else {
+            return self.submit_search();
+        };
+        let next_filters = match Self::parse_search_filter_inputs_from(
+            &draft.filters,
+            &draft.atleast_input,
+            &draft.resolutions_input,
+            &draft.ratios_input,
+            &draft.colors_input,
+        ) {
+            Ok(filters) => filters,
+            Err(err) => {
+                if let Some(draft_mut) = &mut self.search_filters_draft {
+                    draft_mut.error = Some(err);
+                }
+                return Task::none();
+            }
+        };
+
+        let draft = self
+            .search_filters_draft
+            .take()
+            .expect("draft checked above");
+        self.search_atleast_input = draft.atleast_input;
+        self.search_resolutions_input = draft.resolutions_input;
+        self.search_ratios_input = draft.ratios_input;
+        self.search_colors_input = draft.colors_input;
+        self.search_filter_error = None;
+        let dismiss_task = self.dismiss_active_overlay();
+
+        let terms = SearchTerms::raw(self.search_query_input.clone());
+        self.similarity_context = None;
+        let terms_req = self.search.controller.set_terms(terms);
+        let filters_req = self.search.controller.set_filters(next_filters);
+        let req = filters_req.or(terms_req).or_else(|| {
+            matches!(
+                self.search.controller.status(),
+                DiscoveryStatus::Idle | DiscoveryStatus::Failed { .. }
+            )
+            .then(|| self.search.controller.refresh())
+        });
+        let search_task = match req {
+            Some(req) => self.reload_gallery(GalleryKind::Search, req),
+            None => Task::none(),
+        };
+        if search_task.units() == 0 {
+            dismiss_task
+        } else if dismiss_task.units() == 0 {
+            search_task
+        } else {
+            Task::batch([search_task, dismiss_task])
+        }
+    }
+
     fn submit_search(&mut self) -> Task<Message> {
         let base = self.search.controller.filters().clone();
-        let next_filters = match self.parse_search_filter_inputs(&base) {
+        let next_filters = match Self::parse_search_filter_inputs_from(
+            &base,
+            &self.search_atleast_input,
+            &self.search_resolutions_input,
+            &self.search_ratios_input,
+            &self.search_colors_input,
+        ) {
             Ok(filters) => {
                 self.search_filter_error = None;
                 filters
@@ -3495,6 +5293,7 @@ impl WalloraApp {
         };
 
         let terms = SearchTerms::raw(self.search_query_input.clone());
+        self.similarity_context = None;
         let terms_req = self.search.controller.set_terms(terms);
         let filters_req = self.search.controller.set_filters(next_filters);
         let req = filters_req.or(terms_req).or_else(|| {
@@ -3511,6 +5310,8 @@ impl WalloraApp {
     }
 
     fn clear_search(&mut self) -> Task<Message> {
+        self.clear_overlay_and_draft();
+        self.similarity_context = None;
         let defaults = self.session.browse_defaults();
         self.sync_search_inputs_to_defaults(&defaults);
         let terms_req = self.search.controller.set_terms(SearchTerms::default());
@@ -3644,6 +5445,26 @@ impl WalloraApp {
         }
     }
 
+    fn gallery_hover_state(&self, kind: GalleryKind) -> (Option<usize>, f32) {
+        let hovered = self
+            .hovered_tile
+            .and_then(|(k, idx)| (k == kind).then_some(idx));
+        let scale = if hovered.is_none() {
+            1.0
+        } else if self.effective_reduce_motion() {
+            1.035
+        } else {
+            self.hover_anim.interpolate(1.0, 1.035, self.hover_anim_now)
+        };
+        (hovered, scale)
+    }
+
+    fn selected_gallery_wallpaper(&self, kind: GalleryKind) -> Option<&Wallpaper> {
+        let idx = self.gallery_selected(kind)?;
+        let summary = self.gallery_items(kind).get(idx)?;
+        Some(self.inspector_cache.get(&summary.id).unwrap_or(summary))
+    }
+
     fn detail_view_state(&self, is_guest: bool) -> DetailViewState<'_> {
         let Some(detail) = &self.detail else {
             unreachable!("Route::Detail always holds DetailState");
@@ -3700,6 +5521,10 @@ impl WalloraApp {
                 part_path: part_path.as_deref(),
             },
         };
+        let items = self.gallery_items(detail.return_to);
+        let current_pos = items.iter().position(|w| w.id == detail.wallpaper_id);
+        let can_step_prev = current_pos.is_some_and(|idx| idx > 0);
+        let can_step_next = current_pos.is_some_and(|idx| idx + 1 < items.len());
         let wallpaper = detail.wallpaper();
         let default_filename = detail.full_wallpaper().map(default_download_filename);
         DetailViewState {
@@ -3710,7 +5535,18 @@ impl WalloraApp {
             wallpaper,
             has_full_metadata: detail.full_wallpaper().is_some(),
             is_guest,
+            offline_cached_visible: self.detail_offline_cached_visible(),
+            compact_layout: self.layout.is_compact_width() || self.layout.compact_height,
+            compact_height: self.layout.compact_height,
+            back_focus_id: &self.detail_back_focus_id,
+            save_focus_id: &self.detail_save_focus_id,
             preview,
+            blurred_backdrop: detail.blurred_backdrop.as_ref(),
+            actual_pixels: self.detail_actual_pixels,
+            can_step_prev,
+            can_step_next,
+            web_tools_expanded: self.detail_web_tools_expanded,
+            solid_fallback: self.ui_prefs.backdrop_mode == BackdropMode::Solid,
             download,
             default_filename,
             copy_feedback: detail.copy_feedback.as_deref(),
@@ -3718,110 +5554,73 @@ impl WalloraApp {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let nav_buttons = [
-            Route::Home,
-            Route::Search,
-            Route::Collections,
-            Route::Account,
-            Route::Settings,
-        ]
-        .into_iter()
-        .fold(row![].spacing(8), |r, route| {
-            let active = self.route == route;
-            let btn = button(text(route.label()).size(14))
-                .padding([8, 16])
-                .on_press(Message::Navigate(route.clone()))
-                .style(move |theme, status| {
-                    let base = if active {
-                        button::primary(theme, status)
-                    } else {
-                        button::secondary(theme, status)
-                    };
-                    button::Style {
-                        background: Some(Background::Color(if active {
-                            palette::ACCENT
-                        } else {
-                            surface_color()
-                        })),
-                        text_color: if active {
-                            palette::CANVAS
-                        } else {
-                            palette::TEXT_PRIMARY
-                        },
-                        border: Border {
-                            radius: 6.0.into(),
-                            width: 1.0,
-                            color: if active {
-                                palette::ACCENT
-                            } else {
-                                palette::MUTED
-                            },
-                        },
-                        ..base
-                    }
-                });
-            r.push(btn)
-        });
-
-        let session_badge = match self.session.active_account() {
-            Some(account) => text(format!(
-                "{} ({})",
-                account.username,
-                account.verification.label()
-            ))
-            .size(13)
-            .color(if account.verification.is_verified() {
-                palette::SUCCESS
-            } else {
-                palette::WARNING
-            }),
-            None => text("Guest").size(13).color(palette::TEXT_SECONDARY),
-        };
-
-        let header = container(
-            row![
-                text("Wallora").size(20).color(palette::ACCENT),
-                nav_buttons,
-                session_badge,
-            ]
-            .spacing(24)
-            .align_y(Alignment::Center),
-        )
-        .padding([12, 20])
-        .width(Length::Fill)
-        .style(|_theme| container::Style {
-            background: Some(Background::Color(surface_color())),
-            ..Default::default()
-        });
+        let compact_width = self.layout.is_compact_width();
+        let appearance = self.surface_appearance();
+        let solid_fallback = self.ui_prefs.backdrop_mode == BackdropMode::Solid;
+        let nav_padding = if compact_width { [6, 9] } else { [8, 13] };
+        let nav_text_size = if compact_width { 12 } else { 13 };
+        let nav_spacing = if compact_width { 6 } else { 8 };
 
         let scope = self.session.scope();
         let is_guest = matches!(scope.kind, SessionKind::Guest);
         let selectable = selectable_purity(&scope, self.session.user_settings());
+        let similarity_handoff_id = self.similarity_context.as_ref().and_then(|ctx| {
+            (ctx.denied
+                && ctx.scope == scope
+                && ctx.generation == self.search.controller.generation())
+            .then_some(&ctx.wallpaper_id)
+        });
+
+        let (home_hovered, home_scale) = self.gallery_hover_state(GalleryKind::Home);
+        let (search_hovered, search_scale) = self.gallery_hover_state(GalleryKind::Search);
+        let (coll_hovered, coll_scale) = self.gallery_hover_state(GalleryKind::Collections);
+        let (tag_hovered, tag_scale) = self.gallery_hover_state(GalleryKind::Tag);
+        let (uploader_hovered, uploader_scale) = self.gallery_hover_state(GalleryKind::Uploader);
+
         let body = match &self.route {
             Route::Home => views::home::view(views::home::HomeViewState {
                 controller: &self.home.controller,
                 scrollable_id: &self.home.scrollable_id,
+                gallery_focus_id: &self.home.focus_id,
+                retry_focus_id: &self.home.retry_focus_id,
                 metrics: &self.home.metrics,
                 selected: self.home.selected,
+                hovered: home_hovered,
+                hover_scale: home_scale,
+                tile_fit_cover: self.ui_prefs.tile_fit_cover,
+                always_show_meta: self.ui_prefs.always_show_tile_meta,
+                solid_fallback,
                 is_guest,
+                offline_cached_visible: self.gallery_offline_cached_visible(GalleryKind::Home),
                 site_gaps_expanded: self.home_site_gaps_expanded,
+                compact_height: self.layout.compact_height,
+                compact_width,
                 thumbnail_state: |wallpaper| self.home.thumbnail_state(&wallpaper.id),
             }),
             Route::Search => views::search::view(views::search::SearchViewState {
                 query_input: &self.search_query_input,
-                atleast_input: &self.search_atleast_input,
-                resolutions_input: &self.search_resolutions_input,
-                ratios_input: &self.search_ratios_input,
-                colors_input: &self.search_colors_input,
-                filter_error: self.search_filter_error.as_deref(),
                 filters_expanded: self.search_filters_expanded,
+                filters_button_id: &self.search_filters_button_id,
+                search_button_id: &self.search_button_id,
+                clear_button_id: &self.search_clear_button_id,
                 input_ids: &self.search_input_ids,
-                selectable_purity: selectable,
                 is_guest,
+                offline_cached_visible: self.gallery_offline_cached_visible(GalleryKind::Search),
+                compact_width,
+                compact_height: self.layout.compact_height,
+                similarity_handoff_id,
                 controller: &self.search.controller,
                 scrollable_id: &self.search.scrollable_id,
+                gallery_focus_id: &self.search.focus_id,
+                retry_focus_id: &self.search.retry_focus_id,
+                clear_filters_focus_id: &self.search_clear_filters_focus_id,
                 metrics: &self.search.metrics,
                 selected: self.search.selected,
+                hovered: search_hovered,
+                hover_scale: search_scale,
+                tile_fit_cover: self.ui_prefs.tile_fit_cover,
+                always_show_meta: self.ui_prefs.always_show_tile_meta,
+                solid_fallback,
                 thumbnail_state: |wallpaper| self.search.thumbnail_state(&wallpaper.id),
             }),
             Route::Collections => {
@@ -3832,10 +5631,21 @@ impl WalloraApp {
                     username_error: self.collections_username_error.as_deref(),
                     selectable_purity: selectable,
                     is_guest,
+                    offline_cached_visible: self
+                        .gallery_offline_cached_visible(GalleryKind::Collections),
+                    compact_width,
+                    compact_height: self.layout.compact_height,
                     refresh_busy: self.refresh_in_flight.is_some(),
                     scrollable_id: &self.collections.scrollable_id,
+                    gallery_focus_id: &self.collections.focus_id,
+                    retry_focus_id: &self.collections.retry_focus_id,
                     metrics: &self.collections.metrics,
                     selected_tile: self.collections.selected,
+                    hovered: coll_hovered,
+                    hover_scale: coll_scale,
+                    tile_fit_cover: self.ui_prefs.tile_fit_cover,
+                    always_show_meta: self.ui_prefs.always_show_tile_meta,
+                    solid_fallback,
                     thumbnail_state: |wallpaper| self.collections.thumbnail_state(&wallpaper.id),
                 })
             }
@@ -3844,9 +5654,17 @@ impl WalloraApp {
                 back_label: self.back_label_for_stack(),
                 selectable_purity: selectable,
                 is_guest,
+                offline_cached_visible: self.gallery_offline_cached_visible(GalleryKind::Tag),
                 scrollable_id: &self.tag.scrollable_id,
+                gallery_focus_id: &self.tag.focus_id,
+                retry_focus_id: &self.tag.retry_focus_id,
                 metrics: &self.tag.metrics,
                 selected: self.tag.selected,
+                hovered: tag_hovered,
+                hover_scale: tag_scale,
+                tile_fit_cover: self.ui_prefs.tile_fit_cover,
+                always_show_meta: self.ui_prefs.always_show_tile_meta,
+                solid_fallback,
                 thumbnail_state: |wallpaper| self.tag.thumbnail_state(&wallpaper.id),
             }),
             Route::Uploader(_) => views::uploader::view(views::uploader::UploaderViewState {
@@ -3854,9 +5672,17 @@ impl WalloraApp {
                 back_label: self.back_label_for_stack(),
                 selectable_purity: selectable,
                 is_guest,
+                offline_cached_visible: self.gallery_offline_cached_visible(GalleryKind::Uploader),
                 scrollable_id: &self.uploader.scrollable_id,
+                gallery_focus_id: &self.uploader.focus_id,
+                retry_focus_id: &self.uploader.retry_focus_id,
                 metrics: &self.uploader.metrics,
                 selected: self.uploader.selected,
+                hovered: uploader_hovered,
+                hover_scale: uploader_scale,
+                tile_fit_cover: self.ui_prefs.tile_fit_cover,
+                always_show_meta: self.ui_prefs.always_show_tile_meta,
+                solid_fallback,
                 thumbnail_state: |wallpaper| self.uploader.thumbnail_state(&wallpaper.id),
             }),
             Route::Detail(_) => views::detail::view(self.detail_view_state(is_guest)),
@@ -3866,10 +5692,14 @@ impl WalloraApp {
                 api_key_input: &self.api_key_input,
                 sign_in_busy: self.sign_in_in_flight.is_some(),
                 refresh_busy: self.refresh_in_flight.is_some(),
+                solid_fallback,
             }),
             Route::Settings => views::settings::view(views::settings::SettingsViewState {
                 paths: &self.paths,
                 session: &self.session,
+                ui_prefs: &self.ui_prefs,
+                vibrancy_active: self.vibrancy_active,
+                system_reduced_motion: self.system_reduced_motion,
                 proxy_mode: self.proxy_mode,
                 proxy_url_input: &self.proxy_url_input,
                 proxy_feedback: self.proxy_feedback.as_ref(),
@@ -3883,25 +5713,678 @@ impl WalloraApp {
         };
 
         let content = container(body)
-            .padding(24)
+            .padding([
+                self.layout.vertical_gutter as u16,
+                self.layout.horizontal_gutter as u16,
+            ])
             .width(Length::Fill)
             .height(Length::Fill);
 
-        let mut shell = column![header];
-        if let Some(notice) = self.session.notice() {
-            let color = match notice.level {
-                NoticeLevel::Info => palette::SUCCESS,
-                NoticeLevel::Warning => palette::WARNING,
-                NoticeLevel::Error => palette::DANGER,
+        let active_gallery = self.active_gallery_kind();
+        let inspector_pane: Option<Element<'_, Message>> = if let Some(kind) = active_gallery
+            && self.ui_prefs.inspector_open
+        {
+            let selected_wp = self.selected_gallery_wallpaper(kind);
+            let (thumb, has_full, meta_loading) = match selected_wp {
+                Some(wp) => {
+                    let thumb = match kind {
+                        GalleryKind::Home => self.home.thumbnail_state(&wp.id),
+                        GalleryKind::Search => self.search.thumbnail_state(&wp.id),
+                        GalleryKind::Collections => self.collections.thumbnail_state(&wp.id),
+                        GalleryKind::Tag => self.tag.thumbnail_state(&wp.id),
+                        GalleryKind::Uploader => self.uploader.thumbnail_state(&wp.id),
+                    };
+                    let has_full = self.inspector_cache.contains_key(&wp.id);
+                    let loading = self
+                        .inspector_in_flight
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == wp.id);
+                    (thumb, has_full, loading)
+                }
+                None => (ThumbnailViewState::Loading, false, false),
             };
-            shell = shell.push(
-                container(text(notice.message.as_str()).size(13).color(color))
-                    .padding([12, 24])
+            let dl_busy = self.detail.as_ref().is_some_and(|d| {
+                matches!(
+                    d.download,
+                    DetailDownloadState::PickingLocation { .. }
+                        | DetailDownloadState::Downloading { .. }
+                )
+            });
+            Some(
+                ViewFrame::collapsed(
+                    !self.layout.inspector_docked,
+                    views::inspector::view(views::inspector::InspectorViewState {
+                        wallpaper: selected_wp,
+                        thumb,
+                        metadata_loading: meta_loading,
+                        has_full_metadata: has_full,
+                        download_busy: dl_busy,
+                        solid_fallback,
+                        appearance,
+                    }),
+                )
+                .into(),
+            )
+        } else {
+            None
+        };
+
+        let caption_controls = || {
+            traffic_lights(
+                self.traffic_lights_hovered,
+                self.window_maximized,
+                Message::TrafficLightsHover,
+                Message::WindowCloseRequested,
+                Message::WindowMinimizeRequested,
+                Message::WindowToggleMaximizeRequested,
+            )
+        };
+        let (sidebar, header) = if self.layout.sidebar_visible {
+            let mut title_bar = row![].spacing(10).align_y(Alignment::Center);
+            if self.ui_prefs.macos_traffic_lights {
+                title_bar = title_bar.push(caption_controls());
+            }
+            title_bar = title_bar.push(
+                text("Wallora")
+                    .size(16)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette::TEXT_PRIMARY)
                     .width(Length::Fill),
             );
+            let drag_header = container(window_drag_bar(
+                title_bar,
+                Message::WindowDragStart,
+                Message::WindowToggleMaximizeRequested,
+            ))
+            .width(Length::Fill);
+
+            let account_badge = match self.session.active_account() {
+                Some(acct) => ellipsize_username(&acct.username, 12),
+                None => "Guest".to_string(),
+            };
+
+            let sidebar_nav = column![
+                text("DISCOVER")
+                    .size(11)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette::TEXT_SECONDARY),
+                sidebar_nav_item(
+                    self.header_ids.home.clone(),
+                    Icon::Sparkles,
+                    "Browse",
+                    None,
+                    self.route == Route::Home,
+                    Message::Navigate(Route::Home),
+                ),
+                sidebar_nav_item(
+                    self.header_ids.search.clone(),
+                    Icon::Search,
+                    "Search",
+                    None,
+                    self.route == Route::Search,
+                    Message::Navigate(Route::Search),
+                ),
+                sidebar_nav_item(
+                    self.header_ids.collections.clone(),
+                    Icon::Folder,
+                    "Collections",
+                    None,
+                    self.route == Route::Collections,
+                    Message::Navigate(Route::Collections),
+                ),
+                Space::new().height(6),
+                toolbar_pill_button(
+                    self.header_ids.wallhaven_hub_button.clone(),
+                    Icon::Globe,
+                    "On Wallhaven",
+                    self.active_overlay == Some(ActiveOverlay::WallhavenHub),
+                    Some(Message::ToggleWallhavenHub),
+                ),
+                Space::new().height(if self.layout.compact_height {
+                    Length::Fixed(6.0)
+                } else {
+                    Length::Fill
+                }),
+                rule::horizontal(1).style(subtle_rule_style()),
+                sidebar_nav_item(
+                    self.header_ids.account.clone(),
+                    Icon::User,
+                    "Account",
+                    Some(account_badge),
+                    self.route == Route::Account,
+                    Message::Navigate(Route::Account),
+                ),
+                sidebar_nav_item(
+                    self.header_ids.settings.clone(),
+                    Icon::Gear,
+                    "Settings",
+                    None,
+                    self.route == Route::Settings,
+                    Message::Navigate(Route::Settings),
+                ),
+            ]
+            .spacing(4);
+            let sidebar_nav: Element<'_, Message> = if self.layout.compact_height {
+                scrollable(container(sidebar_nav).padding(4))
+                    .style(crate::theme::slim_scrollable_style())
+                    .into()
+            } else {
+                sidebar_nav.into()
+            };
+            let sidebar = container(column![drag_header, sidebar_nav].spacing(12))
+                .padding([12, 12])
+                .width(Length::Fixed(SIDEBAR_WIDTH))
+                .height(Length::Fill)
+                .style(sidebar_style(appearance));
+
+            let mut top_toolbar = row![
+                toolbar_icon_button(
+                    self.header_ids.sidebar_toggle.clone(),
+                    Icon::SidebarLeft,
+                    "Toggle Sidebar (Ctrl+\\)",
+                    true,
+                    Some(Message::ToggleSidebar),
+                ),
+                toolbar_pill_button(
+                    self.header_ids.spotlight_button.clone(),
+                    Icon::Search,
+                    "Spotlight  Ctrl+K",
+                    self.active_overlay == Some(ActiveOverlay::Spotlight),
+                    Some(Message::OpenSpotlight),
+                ),
+                container(window_drag_bar(
+                    Space::new().width(Length::Fill).height(Length::Fixed(34.0)),
+                    Message::WindowDragStart,
+                    Message::WindowToggleMaximizeRequested,
+                ))
+                .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if active_gallery.is_some() {
+                top_toolbar = top_toolbar
+                    .push(zoom_slider_pill(
+                        self.ui_prefs.tile_target_width_px,
+                        Message::SetTileTargetWidth,
+                    ))
+                    .push(toolbar_icon_button(
+                        self.header_ids.tile_fit_toggle.clone(),
+                        if self.ui_prefs.tile_fit_cover {
+                            Icon::AspectFill
+                        } else {
+                            Icon::AspectFit
+                        },
+                        "Toggle Cover / Contain Tile Framing",
+                        !self.ui_prefs.tile_fit_cover,
+                        Some(Message::ToggleTileFitMode),
+                    ));
+            }
+
+            top_toolbar = top_toolbar.push(toolbar_icon_button(
+                self.header_ids.shortcut_help_button.clone(),
+                Icon::Keyboard,
+                "Keyboard Shortcuts (?)",
+                self.active_overlay == Some(ActiveOverlay::ShortcutHelp),
+                Some(Message::OpenShortcutHelp),
+            ));
+
+            if active_gallery.is_some() && self.layout.can_dock_inspector() {
+                top_toolbar = top_toolbar.push(toolbar_icon_button(
+                    self.header_ids.inspector_toggle.clone(),
+                    Icon::InspectorRight,
+                    "Toggle Live Inspector (I)",
+                    self.ui_prefs.inspector_open,
+                    Some(Message::ToggleInspector),
+                ));
+            }
+
+            let toolbar_strip = container(top_toolbar)
+                .padding([7, self.layout.horizontal_gutter as u16])
+                .width(Length::Fill)
+                .height(Length::Fixed(48.0))
+                .style(toolbar_style(appearance));
+
+            (Element::from(sidebar), Element::from(toolbar_strip))
+        } else {
+            let primary_nav = [
+                (Route::Home, self.header_ids.home.clone()),
+                (Route::Search, self.header_ids.search.clone()),
+                (Route::Collections, self.header_ids.collections.clone()),
+            ]
+            .into_iter()
+            .fold(row![].spacing(nav_spacing), |r, (route, id)| {
+                let active = self.route == route;
+                let btn = button(text(route.label()).size(nav_text_size).font(if active {
+                    FONT_SEMIBOLD
+                } else {
+                    FONT_REGULAR
+                }))
+                .padding(nav_padding)
+                .style(pill_button_style(active));
+                r.push(focusable_button(id, btn, Some(Message::Navigate(route))))
+            });
+
+            let account_active = self.route == Route::Account;
+            let account_label: Element<'_, Message> = match self.session.active_account() {
+                Some(account) => {
+                    let short_name = ellipsize_username(
+                        &account.username,
+                        self.layout.header_account_max_chars(),
+                    );
+                    let name_color = if account.verification.is_verified() {
+                        palette::SUCCESS
+                    } else {
+                        palette::WARNING
+                    };
+                    row![
+                        text("Account:")
+                            .size(nav_text_size)
+                            .color(palette::TEXT_SECONDARY),
+                        text(short_name)
+                            .size(nav_text_size)
+                            .font(if account_active {
+                                FONT_SEMIBOLD
+                            } else {
+                                FONT_REGULAR
+                            })
+                            .color(name_color),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .into()
+                }
+                None => row![
+                    text("Account:")
+                        .size(nav_text_size)
+                        .color(palette::TEXT_SECONDARY),
+                    text("Guest")
+                        .size(nav_text_size)
+                        .font(if account_active {
+                            FONT_SEMIBOLD
+                        } else {
+                            FONT_REGULAR
+                        })
+                        .color(palette::TEXT_PRIMARY),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .into(),
+            };
+            let account_btn = focusable_button(
+                self.header_ids.account.clone(),
+                button(account_label)
+                    .padding(nav_padding)
+                    .style(pill_button_style(account_active)),
+                Some(Message::Navigate(Route::Account)),
+            );
+
+            let trailing_action: Element<'_, Message> = if self.layout.show_settings_in_menu() {
+                let menu_open = self.active_overlay == Some(ActiveOverlay::CompactMenu);
+                focusable_button(
+                    self.header_ids.compact_menu_button.clone(),
+                    button(
+                        text(if menu_open { "Close" } else { "Menu" })
+                            .size(nav_text_size)
+                            .font(if menu_open {
+                                FONT_SEMIBOLD
+                            } else {
+                                FONT_REGULAR
+                            }),
+                    )
+                    .padding(nav_padding)
+                    .style(pill_button_style(menu_open)),
+                    Some(Message::ToggleCompactMenu),
+                )
+            } else {
+                let settings_active = self.route == Route::Settings;
+                focusable_button(
+                    self.header_ids.settings.clone(),
+                    button(
+                        text("Settings")
+                            .size(nav_text_size)
+                            .font(if settings_active {
+                                FONT_SEMIBOLD
+                            } else {
+                                FONT_REGULAR
+                            }),
+                    )
+                    .padding(nav_padding)
+                    .style(pill_button_style(settings_active)),
+                    Some(Message::Navigate(Route::Settings)),
+                )
+            };
+
+            let mut header_row = row![].spacing(nav_spacing).align_y(Alignment::Center);
+            let separate_caption =
+                self.ui_prefs.macos_traffic_lights && self.layout.show_settings_in_menu();
+            if self.ui_prefs.macos_traffic_lights && !separate_caption {
+                header_row = header_row.push(caption_controls());
+            }
+            if self.layout.breakpoint == ShellBreakpoint::Expanded {
+                header_row = header_row.push(toolbar_icon_button(
+                    self.header_ids.sidebar_toggle.clone(),
+                    Icon::SidebarLeft,
+                    "Expand Sidebar (Ctrl+\\)",
+                    false,
+                    Some(Message::ToggleSidebar),
+                ));
+            } else if !compact_width {
+                header_row = header_row.push(
+                    text("Wallora")
+                        .size(if self.layout.compact_height { 16 } else { 18 })
+                        .font(FONT_SEMIBOLD)
+                        .color(palette::ACCENT),
+                );
+            }
+            if active_gallery.is_some() && self.layout.can_dock_inspector() {
+                header_row = header_row.push(toolbar_icon_button(
+                    self.header_ids.inspector_toggle.clone(),
+                    Icon::InspectorRight,
+                    "Toggle Live Inspector (I)",
+                    self.ui_prefs.inspector_open,
+                    Some(Message::ToggleInspector),
+                ));
+            }
+            header_row = header_row
+                .push(primary_nav)
+                .push(
+                    container(window_drag_bar(
+                        Space::new().width(Length::Fill).height(Length::Fixed(28.0)),
+                        Message::WindowDragStart,
+                        Message::WindowToggleMaximizeRequested,
+                    ))
+                    .width(Length::Fill),
+                )
+                .push(account_btn)
+                .push(trailing_action);
+
+            let mut header_rows = column![];
+            if separate_caption {
+                header_rows = header_rows.push(
+                    row![
+                        caption_controls(),
+                        window_drag_bar(
+                            Space::new().width(Length::Fill).height(CAPTION_TARGET_SIZE),
+                            Message::WindowDragStart,
+                            Message::WindowToggleMaximizeRequested,
+                        ),
+                    ]
+                    .padding([6, self.layout.horizontal_gutter as u16]),
+                );
+            }
+            let header = container(header_row)
+                .padding([
+                    if self.layout.compact_height || compact_width {
+                        6
+                    } else {
+                        8
+                    },
+                    self.layout.horizontal_gutter as u16,
+                ])
+                .width(Length::Fill)
+                .style(toolbar_style(appearance));
+            header_rows = header_rows.push(header);
+
+            (Space::new().into(), header_rows.into())
+        };
+
+        // Keep the route and its state in the same slot when navigation reflows.
+        let mut workspace_row = row![content].width(Length::Fill).height(Length::Fill);
+        if let Some(inspector) = inspector_pane {
+            workspace_row = workspace_row.push(inspector);
         }
-        shell
-            .push(content)
+        let workspace = column![header, workspace_row]
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let base_shell = container(
+            row![sidebar, workspace]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(canvas_backdrop_style(appearance));
+
+        let hud_layer: Option<Element<'_, Message>> = if let Some(notice) = self.session.notice() {
+            let level = match notice.level {
+                NoticeLevel::Info => HudLevel::Info,
+                NoticeLevel::Warning => HudLevel::Warning,
+                NoticeLevel::Error => HudLevel::Error,
+            };
+            Some(
+                column![
+                    Space::new().height(Length::Fill),
+                    dynamic_island_hud(
+                        level,
+                        notice.message.as_str(),
+                        self.header_ids.hud_dismiss.clone(),
+                        Message::DismissNotice,
+                    ),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            )
+        } else if let Some((level, msg)) = &self.toast {
+            Some(
+                column![
+                    Space::new().height(Length::Fill),
+                    dynamic_island_hud(
+                        *level,
+                        msg.as_str(),
+                        self.header_ids.hud_dismiss.clone(),
+                        Message::DismissToast,
+                    ),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            )
+        } else {
+            None
+        };
+
+        let inert_base = ViewFrame::inert(self.active_overlay.is_some(), base_shell);
+        let mut root_layers: Vec<Element<'_, Message>> = vec![inert_base.into()];
+        if let Some(hud) = hud_layer
+            && self.active_overlay.is_none()
+        {
+            root_layers.push(hud);
+        }
+
+        if let Some(active_overlay) = self.active_overlay {
+            let overlay_card: Option<Element<'_, Message>> = match active_overlay {
+                ActiveOverlay::CompactMenu => {
+                    let settings_active = self.route == Route::Settings;
+                    Some(
+                        container(
+                            column![
+                                row![
+                                    text("Menu")
+                                        .size(16)
+                                        .font(FONT_SEMIBOLD)
+                                        .color(palette::TEXT_PRIMARY)
+                                        .width(Length::Fill),
+                                    focusable_button(
+                                        self.header_ids.compact_menu_close.clone(),
+                                        button(text("Close").size(12))
+                                            .padding([6, 12])
+                                            .style(pill_button_style(false)),
+                                        Some(Message::DismissOverlay),
+                                    ),
+                                ]
+                                .spacing(12)
+                                .align_y(Alignment::Center),
+                                focusable_button(
+                                    self.header_ids.compact_menu_settings.clone(),
+                                    button(text("Settings").size(14).font(if settings_active {
+                                        FONT_SEMIBOLD
+                                    } else {
+                                        FONT_REGULAR
+                                    }))
+                                    .padding([8, 16])
+                                    .width(Length::Fill)
+                                    .style(pill_button_style(settings_active)),
+                                    Some(Message::Navigate(Route::Settings)),
+                                ),
+                            ]
+                            .spacing(12),
+                        )
+                        .padding(16)
+                        .width(Length::Fixed(240.0))
+                        .style(floating_sheet_style())
+                        .into(),
+                    )
+                }
+                ActiveOverlay::SearchFilters => self.search_filters_draft.as_ref().map(|draft| {
+                    views::search::filters_overlay(views::search::SearchFiltersOverlayState {
+                        draft,
+                        applied_filters: self.search.controller.filters(),
+                        selectable_purity: selectable,
+                        input_ids: &self.search_input_ids,
+                        apply_focus_id: &self.search_filters_apply_focus_id,
+                        clear_focus_id: &self.search_filters_clear_focus_id,
+                        cancel_focus_id: &self.search_filters_cancel_focus_id,
+                        close_focus_id: &self.search_filters_close_focus_id,
+                        compact_width,
+                    })
+                }),
+                ActiveOverlay::Spotlight => {
+                    let mut quick_actions = vec![
+                        (
+                            Id::new("spotlight-go-browse"),
+                            Icon::Sparkles,
+                            "Browse Feeds",
+                            "Latest · Toplist · Random",
+                            Message::Navigate(Route::Home),
+                        ),
+                        (
+                            Id::new("spotlight-go-collections"),
+                            Icon::Folder,
+                            "Collections",
+                            "Own & public collections",
+                            Message::Navigate(Route::Collections),
+                        ),
+                        (
+                            Id::new("spotlight-go-settings"),
+                            Icon::Gear,
+                            "Settings",
+                            "Scale · Material · Cache",
+                            Message::Navigate(Route::Settings),
+                        ),
+                    ];
+                    if active_gallery.is_some() && self.layout.can_dock_inspector() {
+                        quick_actions.push((
+                            Id::new("spotlight-toggle-inspector"),
+                            Icon::InspectorRight,
+                            "Toggle Inspector",
+                            "I",
+                            Message::ToggleInspector,
+                        ));
+                    }
+                    Some(spotlight_overlay(SpotlightViewState {
+                        input_id: &self.spotlight_input_id,
+                        close_id: &self.spotlight_close_id,
+                        query: &self.spotlight_query,
+                        on_query_change: Message::SpotlightQueryChanged,
+                        on_submit: Message::SpotlightSubmit,
+                        on_close: Message::DismissOverlay,
+                        on_insert_token: Message::SpotlightInsertToken,
+                        quick_actions,
+                    }))
+                }
+                ActiveOverlay::ShortcutHelp => Some(shortcut_help_overlay(
+                    self.shortcut_help_close_id.clone(),
+                    Message::DismissOverlay,
+                )),
+                ActiveOverlay::WallhavenHub => {
+                    let hot_handoff = UnsupportedFeature::HotSorting.hand_off();
+                    let mut cards = column![
+                        row![
+                            icon(Icon::Globe, 18.0, palette::ACCENT),
+                            text("Continue on wallhaven.cc")
+                                .size(17)
+                                .font(FONT_SEMIBOLD)
+                                .color(palette::TEXT_PRIMARY)
+                                .width(Length::Fill),
+                            focusable_button_with_radius(
+                                self.wallhaven_hub_close_id.clone(),
+                                button(text("Close").size(12).font(FONT_MEDIUM))
+                                    .padding([5, 12])
+                                    .style(secondary_button_style()),
+                                Some(Message::DismissOverlay),
+                                8.0,
+                            ),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                        handoff_disclosure_row(
+                            Id::new("hub-gap-hot"),
+                            UnsupportedFeature::HotSorting.title(),
+                            UnsupportedFeature::HotSorting.explanation(),
+                            hot_handoff.label,
+                            Message::OpenUnsupportedFeature(UnsupportedFeature::HotSorting),
+                        ),
+                    ]
+                    .spacing(10);
+                    for action in SiteGapAction::ALL {
+                        cards = cards.push(handoff_disclosure_row(
+                            Id::from(format!("hub-gap-{action:?}")),
+                            action.title(),
+                            action.explanation(),
+                            action.label(),
+                            Message::OpenSiteGap(action),
+                        ));
+                    }
+                    Some(
+                        scrollable(
+                            container(cards)
+                                .padding(20)
+                                .width(Length::Fill)
+                                .max_width(580.0)
+                                .style(floating_sheet_style()),
+                        )
+                        .style(crate::theme::slim_scrollable_style())
+                        .into(),
+                    )
+                }
+            };
+
+            if let Some(card) = overlay_card {
+                let scrim = mouse_area(
+                    container(Space::new().width(Length::Fill).height(Length::Fill))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(|_theme| container::Style {
+                            background: Some(Background::Color(Color::from_rgba(
+                                0.0, 0.0, 0.0, 0.60,
+                            ))),
+                            ..Default::default()
+                        }),
+                )
+                .on_press(Message::DismissOverlay);
+
+                let modal_layer = container(iced::widget::opaque(card))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding([
+                        self.layout.vertical_gutter as u16,
+                        self.layout.horizontal_gutter as u16,
+                    ])
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill);
+
+                root_layers.push(scrim.into());
+                root_layers.push(modal_layer.into());
+            }
+        }
+
+        if self.ui_prefs.macos_traffic_lights && !self.window_maximized && self.window_id.is_some()
+        {
+            root_layers.push(window_resize_handles(Message::WindowDragResize));
+        }
+        iced::widget::Stack::with_children(root_layers)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -4566,6 +7049,7 @@ mod tests {
         LoadedThumbnail {
             handle: iced_image::Handle::from_rgba(1, 1, vec![255, 128, 0, 255]),
             stale,
+            source: ImageSource::Network,
         }
     }
 
@@ -4812,6 +7296,8 @@ mod tests {
         assert_eq!(reset_q.purity, Some(PurityMask::SFW_ONLY));
         assert_eq!(reset_q.categories, Some(CategoryMask::ALL));
         let _ = app.update(Message::SearchToggleFiltersPanel);
+        assert!(app.search_filters_expanded);
+        let _ = app.update(Message::SearchToggleFiltersPanel);
         assert!(!app.search_filters_expanded);
         let _ = app.view();
     }
@@ -5034,11 +7520,12 @@ mod tests {
         assert!(!w00_handle.is_aborted());
         assert!(!app.home.thumbnails.contains_key(&WallpaperId::new("w39")));
 
-        // Scroll to the bottom rows so row 0 leaves the visible + overscan window.
+        // Scroll to the bottom rows so row 0 leaves the visible + overscan window and w39 enters.
         let content_h = app.home.metrics.total_content_height(40);
+        let bottom_offset = (content_h - 450.0).max(0.0);
         let _ = app.update(Message::GalleryScrolled {
             kind: GalleryKind::Home,
-            offset_y: 1600.0,
+            offset_y: bottom_offset,
             viewport_width: 1200.0,
             viewport_height: 450.0,
             content_height: content_h,
@@ -5202,24 +7689,70 @@ mod tests {
             Ok(sample_page(&id_refs, 1, 1, None)),
         );
 
-        let _ = app.update(Message::RuntimeGalleryKey(GridKey::Down));
+        // Navigating via GalleryFocusChecked only moves selection when the gallery owns focus.
+        let _ = app.update(Message::GalleryFocusChecked {
+            kind: GalleryKind::Home,
+            key: GridKey::Down,
+            gallery_focused: false,
+        });
+        assert_eq!(app.home.selected, None);
+
+        let _ = app.update(Message::GalleryFocusChecked {
+            kind: GalleryKind::Home,
+            key: GridKey::Down,
+            gallery_focused: true,
+        });
         assert_eq!(app.home.selected, Some(0));
-        let _ = app.update(Message::RuntimeGalleryKey(GridKey::Right));
+        let _ = app.update(Message::GalleryFocusChecked {
+            kind: GalleryKind::Home,
+            key: GridKey::Right,
+            gallery_focused: true,
+        });
         assert_eq!(app.home.selected, Some(1));
-        let _ = app.update(Message::RuntimeGalleryKey(GridKey::Down));
-        assert_eq!(app.home.selected, Some(5));
-        let _ = app.update(Message::RuntimeGalleryKey(GridKey::Left));
-        assert_eq!(app.home.selected, Some(4));
-        let _ = app.update(Message::RuntimeGalleryKey(GridKey::Up));
+        let cols = app.home.metrics.columns();
+        assert!(cols >= 2);
+        let _ = app.update(Message::GalleryFocusChecked {
+            kind: GalleryKind::Home,
+            key: GridKey::Down,
+            gallery_focused: true,
+        });
+        assert_eq!(app.home.selected, Some(1 + cols));
+        let _ = app.update(Message::GalleryFocusChecked {
+            kind: GalleryKind::Home,
+            key: GridKey::Left,
+            gallery_focused: true,
+        });
+        assert_eq!(app.home.selected, Some(cols));
+        let _ = app.update(Message::GalleryFocusChecked {
+            kind: GalleryKind::Home,
+            key: GridKey::Up,
+            gallery_focused: true,
+        });
         assert_eq!(app.home.selected, Some(0));
-        let _ = app.update(Message::RuntimeGalleryKey(GridKey::PageDown));
+        let _ = app.update(Message::GalleryFocusChecked {
+            kind: GalleryKind::Home,
+            key: GridKey::PageDown,
+            gallery_focused: true,
+        });
         assert!(app.home.selected.unwrap() > 0);
-        let _ = app.update(Message::RuntimeGalleryKey(GridKey::PageUp));
+        let _ = app.update(Message::GalleryFocusChecked {
+            kind: GalleryKind::Home,
+            key: GridKey::PageUp,
+            gallery_focused: true,
+        });
         assert_eq!(app.home.selected, Some(0));
-        let _ = app.update(Message::RuntimeGalleryKey(GridKey::End));
+        let _ = app.update(Message::GalleryFocusChecked {
+            kind: GalleryKind::Home,
+            key: GridKey::End,
+            gallery_focused: true,
+        });
         assert_eq!(app.home.selected, Some(19));
         assert!(app.home.metrics.scroll_y > 0.0);
-        let _ = app.update(Message::RuntimeGalleryKey(GridKey::Home));
+        let _ = app.update(Message::GalleryFocusChecked {
+            kind: GalleryKind::Home,
+            key: GridKey::Home,
+            gallery_focused: true,
+        });
         assert_eq!(app.home.selected, Some(0));
         assert_eq!(app.home.metrics.scroll_y, 0.0);
 
@@ -5239,18 +7772,20 @@ mod tests {
         assert_eq!(app.search.selected, None);
 
         assert_eq!(
-            app.update(Message::SearchKeyFocusChecked {
+            app.update(Message::GalleryFocusChecked {
+                kind: GalleryKind::Search,
                 key: GridKey::Down,
-                any_input_focused: true,
+                gallery_focused: false,
             })
             .units(),
             0
         );
         assert_eq!(app.search.selected, None);
 
-        let _ = app.update(Message::SearchKeyFocusChecked {
+        let _ = app.update(Message::GalleryFocusChecked {
+            kind: GalleryKind::Search,
             key: GridKey::Down,
-            any_input_focused: false,
+            gallery_focused: true,
         });
         assert_eq!(app.search.selected, Some(0));
     }
@@ -5506,8 +8041,12 @@ mod tests {
 
         // Pressing Enter with no selection does nothing.
         assert_eq!(
-            app.update(Message::RuntimeGalleryKey(GridKey::Activate))
-                .units(),
+            app.update(Message::GalleryFocusChecked {
+                kind: GalleryKind::Home,
+                key: GridKey::Activate,
+                gallery_focused: true,
+            })
+            .units(),
             0
         );
         assert_eq!(app.route, Route::Home);
@@ -5548,9 +8087,10 @@ mod tests {
         );
         app.search.selected = Some(0);
         assert_eq!(
-            app.update(Message::SearchKeyFocusChecked {
+            app.update(Message::GalleryFocusChecked {
+                kind: GalleryKind::Search,
                 key: GridKey::Activate,
-                any_input_focused: true,
+                gallery_focused: false,
             })
             .units(),
             0
@@ -5558,9 +8098,10 @@ mod tests {
         assert_eq!(app.route, Route::Search);
 
         assert!(
-            app.update(Message::SearchKeyFocusChecked {
+            app.update(Message::GalleryFocusChecked {
+                kind: GalleryKind::Search,
                 key: GridKey::Activate,
-                any_input_focused: false,
+                gallery_focused: true,
             })
             .units()
                 > 0
@@ -5906,6 +8447,13 @@ mod tests {
             DetailDownloadState::Downloading { op_id, .. } => *op_id,
             _ => panic!("expected Downloading"),
         };
+        assert_eq!(app.update(Message::FocusSearchShortcut).units(), 0);
+        assert_eq!(
+            app.update(Message::EscapePressed { captured: true })
+                .units(),
+            0
+        );
+        assert_eq!(app.route, Route::Detail(WallpaperId::new("z9k2")));
         let _ = app.update(Message::DetailDownloadProgress {
             op_id: dl_op,
             scope: scope.clone(),
@@ -6282,25 +8830,28 @@ mod tests {
                 > 0
         );
         assert_eq!(
-            app.update(Message::CollectionsKeyFocusChecked {
+            app.update(Message::GalleryFocusChecked {
+                kind: GalleryKind::Collections,
                 key: GridKey::Down,
-                input_focused: true,
+                gallery_focused: false,
             })
             .units(),
             0
         );
         assert_eq!(app.collections.selected, None);
 
-        let _ = app.update(Message::CollectionsKeyFocusChecked {
+        let _ = app.update(Message::GalleryFocusChecked {
+            kind: GalleryKind::Collections,
             key: GridKey::Down,
-            input_focused: false,
+            gallery_focused: true,
         });
         assert_eq!(app.collections.selected, Some(0));
 
         assert!(
-            app.update(Message::CollectionsKeyFocusChecked {
+            app.update(Message::GalleryFocusChecked {
+                kind: GalleryKind::Collections,
                 key: GridKey::Activate,
-                input_focused: false,
+                gallery_focused: true,
             })
             .units()
                 > 0
@@ -6668,12 +9219,20 @@ mod tests {
         assert_eq!(app.tag.controller.items().len(), 5);
 
         // Keyboard select & Enter opens Detail(t1); Back returns to Tag(42) preserving scroll & items.
-        let _ = app.update(Message::RuntimeGalleryKey(GridKey::Home));
+        let _ = app.update(Message::GalleryFocusChecked {
+            kind: GalleryKind::Tag,
+            key: GridKey::Home,
+            gallery_focused: true,
+        });
         app.tag.metrics.scroll_y = 240.0;
         assert_eq!(app.tag.selected, Some(0));
         assert!(
-            app.update(Message::RuntimeGalleryKey(GridKey::Activate))
-                .units()
+            app.update(Message::GalleryFocusChecked {
+                kind: GalleryKind::Tag,
+                key: GridKey::Activate,
+                gallery_focused: true,
+            })
+            .units()
                 > 0
         );
         assert_eq!(app.route, Route::Detail(WallpaperId::new("t1")));
@@ -7018,5 +9577,3090 @@ mod tests {
         assert!(dave_meta.is_aborted());
         assert!(dave_page.is_aborted());
         assert_eq!(app.session.scope().kind, SessionKind::Guest);
+    }
+
+    #[test]
+    fn offline_connectivity_preserves_warm_items_marks_loaded_cached_and_recovers_on_retry() {
+        let paths = TestPaths::new();
+        let host = CacheHost::new().expect("cache runtime");
+        let mut app = test_app_with_cache(&paths, &host);
+        let _ = app.ensure_route_loaded(Route::Home);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(&["h1", "h2"], 1, 2, None)),
+        );
+        let _ = deliver_thumb(
+            &mut app,
+            GalleryKind::Home,
+            "h1",
+            Ok(sample_loaded_thumb(false)),
+        );
+        assert_eq!(app.connectivity, CacheConnectivity::Online);
+        assert!(!app.gallery_offline_cached_visible(GalleryKind::Home));
+
+        // Explicit refresh keeps warm items and loaded thumbnails while refetching.
+        let _ = app.update(Message::GalleryRefresh(GalleryKind::Home));
+        assert_eq!(app.home.controller.items().len(), 2);
+        assert!(matches!(
+            app.home.thumbnails.get(&WallpaperId::new("h1")),
+            Some(ThumbnailEntry::Loaded { stale: false, .. })
+        ));
+
+        // Current network failure switches to Offline without discarding warm items/thumbnails.
+        let _ = deliver_page(&mut app, GalleryKind::Home, 1, Err(ProviderError::Network));
+        assert_eq!(app.connectivity, CacheConnectivity::Offline);
+        assert!(app.gallery_offline_cached_visible(GalleryKind::Home));
+        assert_eq!(app.home.controller.items().len(), 2);
+        assert!(matches!(
+            app.home.thumbnails.get(&WallpaperId::new("h1")),
+            Some(ThumbnailEntry::Loaded { stale: true, .. })
+        ));
+        let _ = app.view();
+
+        // Retry succeeds with replacement page 1 -> recovers Online, prunes old IDs, clears stale.
+        let _ = app.update(Message::GalleryRetry(GalleryKind::Home));
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(&["h2", "h3"], 1, 2, None)),
+        );
+        assert_eq!(app.connectivity, CacheConnectivity::Online);
+        assert!(!app.gallery_offline_cached_visible(GalleryKind::Home));
+        assert!(!app.home.thumbnails.contains_key(&WallpaperId::new("h1")));
+
+        let _ = deliver_thumb(
+            &mut app,
+            GalleryKind::Home,
+            "h2",
+            Ok(sample_loaded_thumb(false)),
+        );
+        assert!(matches!(
+            app.home.thumbnails.get(&WallpaperId::new("h2")),
+            Some(ThumbnailEntry::Loaded { stale: false, .. })
+        ));
+    }
+
+    #[test]
+    fn non_connectivity_errors_cache_hits_cancellations_and_stale_responses_do_not_toggle_connectivity()
+     {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let _ = app.ensure_route_loaded(Route::Home);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(&["h1", "h2"], 1, 2, None)),
+        );
+
+        // 403, 429, and 401 never mark offline.
+        let _ = app.update(Message::GalleryRefresh(GalleryKind::Home));
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Err(ProviderError::Forbidden),
+        );
+        assert_eq!(app.connectivity, CacheConnectivity::Online);
+
+        let _ = app.update(Message::GalleryRefresh(GalleryKind::Home));
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Err(ProviderError::RateLimited { retry_after: None }),
+        );
+        assert_eq!(app.connectivity, CacheConnectivity::Online);
+
+        // Stale-generation or stale-scope network errors never flip connectivity.
+        let stale_gen = app.home.controller.generation().saturating_sub(1);
+        let guest_scope = app.session.scope();
+        let _ = app.update(Message::DiscoveryPageLoaded {
+            kind: GalleryKind::Home,
+            response: Box::new(PageResponse {
+                generation: stale_gen,
+                scope: guest_scope.clone(),
+                page: 1,
+                result: Err(ProviderError::Timeout),
+            }),
+        });
+        assert_eq!(app.connectivity, CacheConnectivity::Online);
+
+        // Cancelled thumbnail does not flip connectivity.
+        let _ = deliver_thumb(
+            &mut app,
+            GalleryKind::Home,
+            "h2",
+            Err(ImagePipelineError::Cancelled),
+        );
+        assert_eq!(app.connectivity, CacheConnectivity::Online);
+
+        // Sign in, load page 1 so h1 is InFlight, go offline with current-scope Timeout on page 2,
+        // then verify stale-scope Ok, 401, and cache hits preserve Offline state.
+        sign_in(&mut app, "alice");
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(&["h1", "h2"], 1, 2, None)),
+        );
+        let next_req = app.home.controller.request_next_page().unwrap();
+        let _ = app.spawn_page_request(GalleryKind::Home, next_req);
+        let _ = deliver_page(&mut app, GalleryKind::Home, 2, Err(ProviderError::Timeout));
+        assert_eq!(app.connectivity, CacheConnectivity::Offline);
+
+        let _ = app.update(Message::DiscoveryPageLoaded {
+            kind: GalleryKind::Home,
+            response: Box::new(PageResponse {
+                generation: 1,
+                scope: guest_scope,
+                page: 1,
+                result: Ok(sample_page(&["stale"], 1, 1, None)),
+            }),
+        });
+        assert_eq!(app.connectivity, CacheConnectivity::Offline);
+
+        // Cache hit while offline keeps Offline state and renders stale badge.
+        let _ = deliver_thumb(
+            &mut app,
+            GalleryKind::Home,
+            "h1",
+            Ok(LoadedThumbnail {
+                handle: iced_image::Handle::from_rgba(1, 1, vec![10, 20, 30, 255]),
+                stale: true,
+                source: ImageSource::Cache,
+            }),
+        );
+        assert_eq!(app.connectivity, CacheConnectivity::Offline);
+        assert!(matches!(
+            app.home.thumbnails.get(&WallpaperId::new("h1")),
+            Some(ThumbnailEntry::Loaded { stale: true, .. })
+        ));
+
+        // 401 on current scope revokes Alice to Guest without clearing Offline (until live net Ok).
+        let retry_req = app.home.controller.retry().unwrap();
+        let _ = app.spawn_page_request(GalleryKind::Home, retry_req);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            2,
+            Err(ProviderError::Unauthorized),
+        );
+        assert_eq!(app.session.scope().kind, SessionKind::Guest);
+        assert_eq!(app.connectivity, CacheConnectivity::Offline);
+    }
+
+    #[test]
+    fn detail_more_like_this_403_handoff_is_contextual_to_current_matching_request() {
+        static OPENED_URLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn record_url(url: &str) -> Result<(), String> {
+            OPENED_URLS.lock().unwrap().push(url.to_string());
+            Ok(())
+        }
+
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        app.launch_browser = record_url;
+
+        let _ = app.ensure_route_loaded(Route::Home);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(&["w123"], 1, 1, None)),
+        );
+        let _ = app.update(Message::GallerySelectTile {
+            kind: GalleryKind::Home,
+            index: 0,
+        });
+        let _ = app.update(Message::DetailMoreLikeThis(WallpaperId::new("w123")));
+
+        assert_eq!(app.route, Route::Search);
+        assert_eq!(app.search_query_input, "like:w123");
+        let like_gen = app.search.controller.generation();
+        let like_scope = app.session.scope();
+
+        // Stale-generation 403 must NOT activate the similarity hand-off.
+        let _ = app.update(Message::DiscoveryPageLoaded {
+            kind: GalleryKind::Search,
+            response: Box::new(PageResponse {
+                generation: like_gen.saturating_sub(1),
+                scope: like_scope.clone(),
+                page: 1,
+                result: Err(ProviderError::Forbidden),
+            }),
+        });
+        assert!(
+            app.similarity_context
+                .as_ref()
+                .is_some_and(|ctx| !ctx.denied)
+        );
+
+        // Matching 403 activates the similarity hand-off and launches validated wallhaven.cc URL.
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Search,
+            1,
+            Err(ProviderError::Forbidden),
+        );
+        assert!(
+            app.similarity_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.denied && ctx.wallpaper_id == WallpaperId::new("w123"))
+        );
+        let _ = app.view();
+
+        let _ = app.update(Message::SearchOpenSimilarWallpaperHandOff(
+            WallpaperId::new("w123"),
+        ));
+        assert_eq!(
+            OPENED_URLS.lock().unwrap().last().map(String::as_str),
+            Some("https://wallhaven.cc/w/w123")
+        );
+
+        let _ = app.update(Message::GalleryRefresh(GalleryKind::Search));
+        assert!(
+            app.similarity_context
+                .as_ref()
+                .is_some_and(|ctx| !ctx.denied)
+        );
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Search,
+            1,
+            Err(ProviderError::Forbidden),
+        );
+        assert!(
+            app.similarity_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.denied)
+        );
+
+        // Submitting an unrelated query clears similarity context; an unrelated 403 never shows it.
+        let _ = app.update(Message::SearchQueryChanged("landscape".to_string()));
+        let _ = app.update(Message::SearchSubmit);
+        assert!(app.similarity_context.is_none());
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Search,
+            1,
+            Err(ProviderError::Forbidden),
+        );
+        assert!(app.similarity_context.is_none());
+    }
+
+    #[test]
+    fn step_b_headless_focus_single_gallery_stop_overlays_ctrl_f_escape_and_back_restoration() {
+        use iced::advanced::layout::{self, Layout};
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::operation::{self, focusable};
+        use iced::advanced::widget::{Operation, Tree};
+        use iced::{Font, Pixels};
+
+        fn headless_renderer() -> iced::Renderer {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+                .block_on(<iced::Renderer as Headless>::new(
+                    Font::default(),
+                    Pixels(16.0),
+                    Some("tiny-skia"),
+                ))
+                .expect("tiny-skia")
+        }
+
+        fn run_app_op<T: Send + 'static>(
+            app: &WalloraApp,
+            tree: &mut Tree,
+            renderer: &iced::Renderer,
+            bounds: Size,
+            op: impl Operation<T> + 'static,
+        ) -> Option<T> {
+            let mut ui = app.view();
+            tree.diff(&ui);
+            let mut current: Box<dyn Operation<T>> = Box::new(op);
+            loop {
+                let node = ui.as_widget_mut().layout(
+                    tree,
+                    renderer,
+                    &layout::Limits::new(Size::ZERO, bounds),
+                );
+                {
+                    let mut erased = operation::black_box(current.as_mut());
+                    ui.as_widget_mut()
+                        .operate(tree, Layout::new(&node), renderer, &mut erased);
+                }
+                match current.finish() {
+                    operation::Outcome::None => return None,
+                    operation::Outcome::Some(v) => return Some(v),
+                    operation::Outcome::Chain(next) => current = next,
+                }
+            }
+        }
+
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let renderer = headless_renderer();
+
+        // Populate Home with 12 wallpapers; verify gallery exposes only ONE Tab stop.
+        let _ = app.ensure_route_loaded(Route::Home);
+        let ids: Vec<String> = (0..12).map(|i| format!("w{i:02}")).collect();
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(&id_refs, 1, 2, None)),
+        );
+
+        let bounds_1280 = Size::new(1280.0, 800.0);
+        let _ = app.update(Message::WindowResized(bounds_1280));
+        let mut tree = Tree::new(app.view());
+        let focus_count = run_app_op(&app, &mut tree, &renderer, bounds_1280, focusable::count())
+            .map(|c| c.total)
+            .unwrap_or(0);
+        // Caption (3) + sidebar (6) + top toolbar (6) + Browse toolbar (4)
+        // + 1 gallery stop + Show links (1) = 21.
+        assert_eq!(
+            focus_count, 21,
+            "unexpected focus stop count: {focus_count}"
+        );
+
+        // Adding more items keeps the exact same single gallery focus stop.
+        let more_ids: Vec<String> = (0..24).map(|i| format!("w{i:02}")).collect();
+        let more_refs: Vec<&str> = more_ids.iter().map(String::as_str).collect();
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            2,
+            Ok(sample_page(&more_refs, 2, 2, None)),
+        );
+        let focus_count_24 =
+            run_app_op(&app, &mut tree, &renderer, bounds_1280, focusable::count())
+                .map(|c| c.total)
+                .unwrap_or(0);
+        assert_eq!(focus_count_24, focus_count);
+
+        // Tabbing into gallery focus ID allows arrow navigation; outside it does not.
+        run_app_op(
+            &app,
+            &mut tree,
+            &renderer,
+            bounds_1280,
+            focusable::focus::<()>(app.home.focus_id.clone()),
+        );
+        let is_gallery_focused = run_app_op(
+            &app,
+            &mut tree,
+            &renderer,
+            bounds_1280,
+            focusable::is_focused(app.home.focus_id.clone()),
+        )
+        .unwrap_or(false);
+        assert!(is_gallery_focused);
+
+        // Ctrl+F switches to Search and focuses search query input.
+        let evt_ctrl_f = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Character("f".into()),
+            modified_key: iced::keyboard::Key::Character("f".into()),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyF),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        });
+        assert!(matches!(
+            app_keyboard_event(
+                evt_ctrl_f.clone(),
+                iced::event::Status::Ignored,
+                iced::window::Id::unique()
+            ),
+            Some(Message::FocusSearchShortcut)
+        ));
+        assert!(
+            app_keyboard_event(
+                evt_ctrl_f,
+                iced::event::Status::Captured,
+                iced::window::Id::unique(),
+            )
+            .is_none()
+        );
+        let _ = app.update(Message::FocusSearchShortcut);
+        assert_eq!(app.route, Route::Search);
+        run_app_op(
+            &app,
+            &mut tree,
+            &renderer,
+            bounds_1280,
+            focusable::focus::<()>(app.search_input_ids.query.clone()),
+        );
+        assert_eq!(
+            run_app_op(
+                &app,
+                &mut tree,
+                &renderer,
+                bounds_1280,
+                focusable::find_focused()
+            ),
+            Some(app.search_input_ids.query.clone())
+        );
+
+        // Type query, open Search Filters modal overlay, verify background is Inert.
+        let _ = app.update(Message::SearchQueryChanged("mountains".to_string()));
+        let _ = app.update(Message::SearchSubmit);
+        let ids: Vec<String> = (0..40).map(|i| format!("s{i:02}")).collect();
+        let search_ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Search,
+            1,
+            Ok(sample_page(&search_ids, 1, 2, None)),
+        );
+        let scroll_id = app.search.scrollable_id.clone();
+        run_app_op(
+            &app,
+            &mut tree,
+            &renderer,
+            bounds_1280,
+            operation::scrollable::scroll_to::<()>(
+                scroll_id.clone(),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(400.0),
+                },
+            ),
+        );
+
+        struct GalleryOffset {
+            id: Id,
+            y: Option<f32>,
+        }
+        impl Operation<f32> for GalleryOffset {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<f32>)) {
+                visit(self);
+            }
+
+            fn scrollable(
+                &mut self,
+                id: Option<&Id>,
+                _bounds: iced::Rectangle,
+                _content_bounds: iced::Rectangle,
+                translation: iced::Vector,
+                _state: &mut dyn operation::Scrollable,
+            ) {
+                if id == Some(&self.id) {
+                    self.y = Some(translation.y);
+                }
+            }
+
+            fn finish(&self) -> operation::Outcome<f32> {
+                self.y
+                    .map_or(operation::Outcome::None, operation::Outcome::Some)
+            }
+        }
+        let offset = |app: &WalloraApp, tree: &mut Tree| {
+            run_app_op(
+                app,
+                tree,
+                &renderer,
+                bounds_1280,
+                GalleryOffset {
+                    id: scroll_id.clone(),
+                    y: None,
+                },
+            )
+        };
+        assert_eq!(offset(&app, &mut tree), Some(400.0));
+        let gallery_focus_id = app.search.focus_id.clone();
+        run_app_op(
+            &app,
+            &mut tree,
+            &renderer,
+            bounds_1280,
+            focusable::focus::<()>(gallery_focus_id.clone()),
+        );
+        for connectivity in [CacheConnectivity::Offline, CacheConnectivity::Online] {
+            app.set_connectivity(connectivity);
+            assert_eq!(offset(&app, &mut tree), Some(400.0));
+            assert_eq!(
+                run_app_op(
+                    &app,
+                    &mut tree,
+                    &renderer,
+                    bounds_1280,
+                    focusable::find_focused(),
+                ),
+                Some(gallery_focus_id.clone()),
+            );
+        }
+        let _ = app.update(Message::SearchToggleFiltersPanel);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::SearchFilters));
+        run_app_op(
+            &app,
+            &mut tree,
+            &renderer,
+            bounds_1280,
+            focusable::focus::<()>(app.search_input_ids.atleast.clone()),
+        );
+        // Header Home button is isolated while overlay is active, so focusing it has no effect.
+        run_app_op(
+            &app,
+            &mut tree,
+            &renderer,
+            bounds_1280,
+            focusable::focus::<()>(app.header_ids.home.clone()),
+        );
+        assert_ne!(
+            run_app_op(
+                &app,
+                &mut tree,
+                &renderer,
+                bounds_1280,
+                focusable::find_focused()
+            ),
+            Some(app.header_ids.home.clone())
+        );
+
+        {
+            let mut ui = app.view();
+            tree.diff(&ui);
+            let node = ui.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds_1280),
+            );
+            let layout = Layout::new(&node);
+            let card = layout
+                .children()
+                .nth(2)
+                .unwrap()
+                .children()
+                .next()
+                .unwrap()
+                .bounds();
+            let press =
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
+            for (point, expect_dismiss) in [
+                (iced::Point::new(card.x + 4.0, card.y + 4.0), false),
+                (iced::Point::new(2.0, 2.0), true),
+            ] {
+                let mut messages = Vec::new();
+                ui.as_widget_mut().update(
+                    &mut tree,
+                    &press,
+                    layout,
+                    iced::mouse::Cursor::Available(point),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut messages),
+                    &iced::Rectangle::with_size(bounds_1280),
+                );
+                assert_eq!(
+                    messages
+                        .iter()
+                        .any(|msg| matches!(msg, Message::DismissOverlay)),
+                    expect_dismiss,
+                    "only clicks outside the modal card should dismiss it",
+                );
+            }
+        }
+
+        // A focused text input captures Escape. The same event must dismiss the overlay.
+        let escape = iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape);
+        let event = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: escape.clone(),
+            modified_key: escape,
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let dismiss = app_keyboard_event(
+            event,
+            iced::event::Status::Captured,
+            iced::window::Id::unique(),
+        )
+        .expect("captured Escape must still reach the app while an overlay is open");
+        let _ = app.update(dismiss);
+        assert_eq!(app.active_overlay, None);
+        assert_eq!(app.search_query_input, "mountains");
+        assert_eq!(offset(&app, &mut tree), Some(400.0));
+        run_app_op(
+            &app,
+            &mut tree,
+            &renderer,
+            bounds_1280,
+            focusable::focus::<()>(app.search_filters_button_id.clone()),
+        );
+        assert_eq!(
+            run_app_op(
+                &app,
+                &mut tree,
+                &renderer,
+                bounds_1280,
+                focusable::find_focused()
+            ),
+            Some(app.search_filters_button_id.clone())
+        );
+
+        // Compact 720x370 keeps Browse, Search, Collections, Account, and Settings visible inline;
+        // narrower overflow (< HEADER_SETTINGS_INLINE_MIN_WIDTH) moves Settings behind Menu.
+        let bounds_720 = Size::new(720.0, 370.0);
+        let _ = app.update(Message::WindowResized(bounds_720));
+        assert!(app.layout.is_compact_width());
+        assert!(app.layout.compact_height);
+        assert!(!app.layout.show_settings_in_menu());
+
+        let bounds_overflow = Size::new(540.0, 370.0);
+        let _ = app.update(Message::WindowResized(bounds_overflow));
+        assert!(app.layout.show_settings_in_menu());
+        let _ = app.update(Message::ToggleCompactMenu);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::CompactMenu));
+        let _ = app.update(Message::EscapePressed { captured: false });
+        assert_eq!(app.active_overlay, None);
+
+        // Back restoration: scroll_y + selected_id preserved; if selected_id disappears, picks first visible tile; if empty, focuses query/retry.
+        let _ = app.update(Message::WindowResized(bounds_1280));
+        let _ = app.update(Message::SearchQueryChanged("coast".to_string()));
+        let _ = app.update(Message::SearchSubmit);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Search,
+            1,
+            Ok(sample_page(&id_refs, 1, 2, None)),
+        );
+        app.search.metrics.scroll_y = 224.0;
+        let _ = app.update(Message::GallerySelectTile {
+            kind: GalleryKind::Search,
+            index: 5,
+        });
+        assert_eq!(app.search.selected_id, Some(WallpaperId::new("w05")));
+        assert_eq!(app.route, Route::Detail(WallpaperId::new("w05")));
+
+        let back_task = app.update(Message::DetailBack);
+        assert!(back_task.units() > 0);
+        assert_eq!(app.route, Route::Search);
+        assert_eq!(app.search.selected, Some(5));
+        assert_eq!(app.search.selected_id, Some(WallpaperId::new("w05")));
+        assert_eq!(app.search.metrics.scroll_y, 224.0);
+
+        // Simulate item disappearing before Back -> falls back to first visible tile.
+        app.search.selected_id = Some(WallpaperId::new("removed_id"));
+        let _ = app.restore_gallery_view(GalleryKind::Search);
+        let expected_first_vis = app.search.metrics.visible_item_range(12).start;
+        assert_eq!(app.search.selected, Some(expected_first_vis));
+        assert_eq!(
+            app.search.selected_id,
+            Some(app.search.controller.items()[expected_first_vis].id.clone())
+        );
+    }
+
+    #[test]
+    fn step_c_acceptance_compact_720x370_pixel_geometry_and_selection_vs_focus_contrast() {
+        use iced::advanced::layout::{self, Layout};
+        use iced::advanced::mouse;
+        use iced::advanced::renderer::{Headless, Style as RendererStyle};
+        use iced::advanced::widget::operation::{self, Focusable, focusable};
+        use iced::advanced::widget::{Operation, Tree};
+        use iced::{Font, Pixels, Rectangle};
+
+        struct FindBounds {
+            target: Id,
+            found: Option<Rectangle>,
+        }
+
+        impl Operation<Rectangle> for FindBounds {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Rectangle>)) {
+                operate(self);
+            }
+
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                bounds: Rectangle,
+                _state: &mut dyn Focusable,
+            ) {
+                if id == Some(&self.target) {
+                    self.found = Some(bounds);
+                }
+            }
+
+            fn finish(&self) -> operation::Outcome<Rectangle> {
+                match self.found {
+                    Some(bounds) => operation::Outcome::Some(bounds),
+                    None => operation::Outcome::None,
+                }
+            }
+        }
+
+        fn headless_renderer() -> iced::Renderer {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+                .block_on(<iced::Renderer as Headless>::new(
+                    Font::default(),
+                    Pixels(16.0),
+                    Some("tiny-skia"),
+                ))
+                .expect("tiny-skia")
+        }
+
+        fn solid_thumb(r: u8, g: u8, b: u8) -> LoadedThumbnail {
+            LoadedThumbnail {
+                handle: iced_image::Handle::from_rgba(1, 1, vec![r, g, b, 255]),
+                stale: false,
+                source: ImageSource::Network,
+            }
+        }
+
+        fn measure_and_render(
+            app: &WalloraApp,
+            renderer: &mut iced::Renderer,
+            size: Size,
+            focus_id: Option<Id>,
+            probe_ids: &[Id],
+        ) -> (Vec<Option<Rectangle>>, Vec<u8>) {
+            let mut ui = app.view();
+            let mut tree = Tree::new(&ui);
+            let mut messages = Vec::new();
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            let mut clipboard = iced::advanced::clipboard::Null;
+            let node = ui.as_widget_mut().layout(
+                &mut tree,
+                renderer,
+                &layout::Limits::new(Size::ZERO, size),
+            );
+            let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            ));
+            ui.as_widget_mut().update(
+                &mut tree,
+                &redraw,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                renderer,
+                &mut clipboard,
+                &mut shell,
+                &Rectangle::with_size(size),
+            );
+            if let Some(target) = focus_id {
+                let mut op = focusable::focus::<()>(target);
+                {
+                    let mut erased = operation::black_box(&mut op);
+                    ui.as_widget_mut().operate(
+                        &mut tree,
+                        Layout::new(&node),
+                        renderer,
+                        &mut erased,
+                    );
+                }
+            }
+            let mut measured = Vec::with_capacity(probe_ids.len());
+            for id in probe_ids {
+                let mut op = FindBounds {
+                    target: id.clone(),
+                    found: None,
+                };
+                {
+                    let mut erased = operation::black_box(&mut op);
+                    ui.as_widget_mut().operate(
+                        &mut tree,
+                        Layout::new(&node),
+                        renderer,
+                        &mut erased,
+                    );
+                }
+                measured.push(match op.finish() {
+                    operation::Outcome::Some(rect) => Some(rect),
+                    _ => None,
+                });
+            }
+            iced::advanced::Renderer::reset(renderer, Rectangle::with_size(size));
+            ui.as_widget().draw(
+                &tree,
+                renderer,
+                &app.theme(),
+                &RendererStyle::default(),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &Rectangle::with_size(size),
+            );
+            let pixels = renderer.screenshot(
+                Size::new(size.width as u32, size.height as u32),
+                1.0,
+                palette::CANVAS,
+            );
+            (measured, pixels)
+        }
+
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let mut renderer = headless_renderer();
+
+        // Scenario: Compact 720x370 Browse gallery with light, dark, and amber SFW fixtures,
+        // selected tile (#F5F4F2 border) + focused gallery (#F7B120 focus ring).
+        let compact = Size::new(720.0, 370.0);
+        let _ = app.update(Message::WindowResized(compact));
+        let _ = app.ensure_route_loaded(Route::Home);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(&["sfwl", "sfwd", "sfwa"], 1, 1, None)),
+        );
+        let _ = deliver_thumb(
+            &mut app,
+            GalleryKind::Home,
+            "sfwl",
+            Ok(solid_thumb(240, 240, 236)),
+        );
+        let _ = deliver_thumb(
+            &mut app,
+            GalleryKind::Home,
+            "sfwd",
+            Ok(solid_thumb(18, 18, 18)),
+        );
+        let _ = deliver_thumb(
+            &mut app,
+            GalleryKind::Home,
+            "sfwa",
+            Ok(solid_thumb(224, 144, 32)),
+        );
+        app.set_gallery_selected(GalleryKind::Home, Some(0));
+
+        let (home_bounds, home_pixels) = measure_and_render(
+            &app,
+            &mut renderer,
+            compact,
+            Some(app.home.focus_id.clone()),
+            &[
+                app.home.focus_id.clone(),
+                app.header_ids.home.clone(),
+                app.header_ids.search.clone(),
+                app.header_ids.collections.clone(),
+                app.header_ids.account.clone(),
+                app.header_ids.settings.clone(),
+            ],
+        );
+        let gallery_rect = home_bounds[0].expect("gallery bounds");
+        for (idx, label) in [
+            (1, "Browse"),
+            (2, "Search"),
+            (3, "Collections"),
+            (4, "Account"),
+            (5, "Settings"),
+        ] {
+            let rect = home_bounds[idx].unwrap_or_else(|| panic!("missing {label} bounds"));
+            assert!(
+                rect.x + rect.width <= compact.width - app.layout.horizontal_gutter
+                    && rect.y + rect.height <= app.layout.header_height,
+                "compact header {label} overflows 720px: {rect:?}"
+            );
+        }
+        assert!(
+            gallery_rect.height >= crate::widgets::thumbnail::TILE_CARD_H,
+            "gallery height at 720x370 too short for full tile row: {gallery_rect:?}"
+        );
+        assert!(
+            gallery_rect.y + gallery_rect.height <= compact.height,
+            "gallery clips outside 720x370: {gallery_rect:?}"
+        );
+
+        let has_focus_ring = home_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] >= 245 && px[1] >= 205 && px[1] <= 225 && px[2] <= 30);
+        let has_selected_tile_border = home_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] >= 240 && px[1] >= 240 && px[2] >= 242);
+        assert!(has_focus_ring, "expected #FFD60A focus ring in screenshot");
+        assert!(
+            has_selected_tile_border,
+            "expected #F5F5F7 selected-tile border in screenshot"
+        );
+
+        // Scenario: Compact 720x370 Detail view keeps Back & primary "Save original" visible above fold
+        // for both Browse and long Collections back labels.
+        for kind in [GalleryKind::Home, GalleryKind::Collections] {
+            if kind == GalleryKind::Collections {
+                let _ = app.update(Message::Navigate(Route::Collections));
+            } else {
+                let _ = app.update(Message::Navigate(Route::Home));
+            }
+            let back_route = app.route.clone();
+            app.push_nav_stack(back_route);
+            let w = sample_wallpaper("dt72", Purity::Sfw);
+            let _ = app.open_detail(w.id.clone(), Some(w.clone()), kind);
+            if let Some(detail) = &mut app.detail {
+                detail.metadata = DetailMetadataState::Loaded(Box::new(w));
+            }
+
+            let (detail_bounds, detail_pixels) = measure_and_render(
+                &app,
+                &mut renderer,
+                compact,
+                Some(app.detail_save_focus_id.clone()),
+                &[
+                    app.detail_back_focus_id.clone(),
+                    app.detail_save_focus_id.clone(),
+                ],
+            );
+            let back_rect = detail_bounds[0].expect("Detail Back button bounds");
+            let save_rect = detail_bounds[1].expect("Detail Save original button bounds");
+            assert!(
+                back_rect.y + back_rect.height <= 120.0
+                    && back_rect.x + back_rect.width <= compact.width,
+                "Detail Back button overflows compact top toolbar ({kind:?}): {back_rect:?}"
+            );
+            assert!(
+                save_rect.y + save_rect.height <= 120.0
+                    && save_rect.x + save_rect.width <= compact.width,
+                "Save original clipped/hidden below fold at 720x370 ({kind:?}): {save_rect:?}"
+            );
+            let has_primary_cta = detail_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] >= 240 && px[1] >= 110 && px[1] <= 135 && px[2] <= 38);
+            assert!(
+                has_primary_cta,
+                "expected #FF7A1A Save original primary CTA in Detail screenshot ({kind:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn search_filters_draft_lifecycle_apply_clear_cancel_escape_scrim_and_isolation() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        assert!(app.update(Message::Navigate(Route::Search)).units() > 0);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Search,
+            1,
+            Ok(sample_page(&["s1"], 1, 2, None)),
+        );
+        let _ = app.update(Message::SearchQueryChanged("forest".to_string()));
+        assert!(app.update(Message::SearchSubmit).units() > 0);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Search,
+            1,
+            Ok(sample_page(&["s2"], 1, 2, None)),
+        );
+
+        let applied_before = app.search.controller.filters().clone();
+        let gen_before = app.search.controller.generation();
+
+        // Opening Filters seeds the draft from applied values without issuing a request.
+        let _ = app.update(Message::SearchToggleFiltersPanel);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::SearchFilters));
+        assert_eq!(
+            app.search_filters_draft.as_ref().map(|d| &d.filters),
+            Some(&applied_before)
+        );
+
+        // Modal pill and text edits mutate ONLY draft, never applied state or controller.
+        assert_eq!(
+            app.update(Message::SearchToggleCategory(Category::General))
+                .units(),
+            0
+        );
+        assert_eq!(
+            app.update(Message::SearchTogglePurity(Purity::Sketchy))
+                .units(),
+            0
+        );
+        assert_eq!(
+            app.update(Message::SearchSelectSorting(Sorting::Toplist))
+                .units(),
+            0
+        );
+        assert_eq!(
+            app.update(Message::SearchSelectOrder(SortOrder::Asc))
+                .units(),
+            0
+        );
+        assert_eq!(
+            app.update(Message::SearchSelectTopRange(TopRange::OneWeek))
+                .units(),
+            0
+        );
+        assert_eq!(
+            app.update(Message::SearchAtleastChanged("2560x1440".into()))
+                .units(),
+            0
+        );
+        assert_eq!(
+            app.update(Message::SearchResolutionsChanged("3840x2160".into()))
+                .units(),
+            0
+        );
+        assert_eq!(
+            app.update(Message::SearchRatiosChanged("21x9".into()))
+                .units(),
+            0
+        );
+        assert_eq!(
+            app.update(Message::SearchColorsChanged("#112233".into()))
+                .units(),
+            0
+        );
+        assert_eq!(app.search.controller.filters(), &applied_before);
+        assert_eq!(app.search.controller.generation(), gen_before);
+        assert!(app.search_atleast_input.is_empty());
+
+        // Clear inside modal resets ONLY the draft, preserving query & applied filters.
+        assert_eq!(app.update(Message::SearchClear).units(), 0);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::SearchFilters));
+        assert_eq!(app.search_query_input, "forest");
+        assert_eq!(app.search.controller.filters(), &applied_before);
+        let draft = app.search_filters_draft.as_ref().unwrap();
+        assert_eq!(
+            draft.filters,
+            DiscoveryFilters::from_defaults(&app.session.browse_defaults())
+        );
+        assert!(draft.atleast_input.is_empty());
+        assert!(draft.colors_input.is_empty());
+
+        // Invalid input keeps panel open with actionable error and never alters applied state.
+        let _ = app.update(Message::SearchToggleCategory(Category::Anime));
+        let _ = app.update(Message::SearchAtleastChanged("not-a-dim".into()));
+        let _ = app.update(Message::SearchColorsChanged("nope".into()));
+        assert_eq!(app.update(Message::SearchSubmit).units(), 0);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::SearchFilters));
+        assert!(
+            app.search_filters_draft
+                .as_ref()
+                .and_then(|d| d.error.as_deref())
+                .is_some()
+        );
+        assert_eq!(app.search.controller.filters(), &applied_before);
+        assert_eq!(app.search.controller.generation(), gen_before);
+        assert!(app.search_filter_error.is_none());
+        let _ = app.view();
+
+        // Cancel / Escape / Close / scrim discard the entire draft including text and error.
+        for dismiss_msg in [
+            Message::DismissOverlay,
+            Message::EscapePressed { captured: true },
+            Message::SearchToggleFiltersPanel,
+        ] {
+            let _ = app.update(dismiss_msg);
+            assert_eq!(app.active_overlay, None);
+            assert!(app.search_filters_draft.is_none());
+            assert_eq!(app.search.controller.filters(), &applied_before);
+            assert!(app.search_atleast_input.is_empty());
+
+            // Re-open and verify clean re-seed from applied values, then re-dirty draft.
+            let _ = app.update(Message::SearchToggleFiltersPanel);
+            let reseeded = app.search_filters_draft.as_ref().unwrap();
+            assert_eq!(reseeded.filters, applied_before);
+            assert!(reseeded.atleast_input.is_empty());
+            assert!(reseeded.error.is_none());
+            let _ = app.update(Message::SearchAtleastChanged("bad-again".into()));
+        }
+        let _ = app.update(Message::DismissOverlay);
+        assert!(app.search_filters_draft.is_none());
+
+        // Valid edits applied via Apply issue exactly ONE gallery request and clear draft.
+        let _ = app.update(Message::SearchToggleFiltersPanel);
+        let _ = app.update(Message::SearchToggleCategory(Category::People));
+        let _ = app.update(Message::SearchTogglePurity(Purity::Sketchy));
+        let _ = app.update(Message::SearchSelectSorting(Sorting::Toplist));
+        let _ = app.update(Message::SearchSelectOrder(SortOrder::Asc));
+        let _ = app.update(Message::SearchSelectTopRange(TopRange::ThreeDays));
+        let _ = app.update(Message::SearchAtleastChanged("1920x1080".into()));
+        let _ = app.update(Message::SearchResolutionsChanged("2560x1440".into()));
+        let _ = app.update(Message::SearchRatiosChanged("16x9".into()));
+        let _ = app.update(Message::SearchColorsChanged("#3366AA".into()));
+
+        let apply_task = app.update(Message::SearchSubmit);
+        assert!(apply_task.units() > 0);
+        assert_eq!(app.search.controller.generation(), gen_before + 1);
+        assert_eq!(app.active_overlay, None);
+        assert!(app.search_filters_draft.is_none());
+        let q = app.search.controller.query_for_page(1);
+        assert_eq!(q.q.as_deref(), Some("forest"));
+        assert_eq!(q.atleast, Some(Dimensions::new(1920, 1080)));
+        assert_eq!(q.resolutions, vec![Dimensions::new(2560, 1440)]);
+        assert_eq!(q.ratios, vec![AspectRatio::new("16x9")]);
+        assert_eq!(q.colors.as_deref(), Some("3366aa"));
+        assert_eq!(q.sorting, Some(Sorting::Toplist));
+        assert_eq!(q.order, Some(SortOrder::Asc));
+        assert_eq!(q.top_range, Some(TopRange::ThreeDays));
+
+        // Navigation, Ctrl+F, and session changes discard open drafts without leaking.
+        let _ = app.update(Message::SearchToggleFiltersPanel);
+        let _ = app.update(Message::SearchAtleastChanged("9999x9999".into()));
+        let _ = app.update(Message::Navigate(Route::Home));
+        assert!(app.search_filters_draft.is_none());
+        assert_eq!(app.active_overlay, None);
+
+        let _ = app.update(Message::Navigate(Route::Search));
+        let _ = app.update(Message::SearchToggleFiltersPanel);
+        let _ = app.update(Message::SearchColorsChanged("#abcdef".into()));
+        let _ = app.update(Message::FocusSearchShortcut);
+        assert!(app.search_filters_draft.is_none());
+        assert_eq!(app.active_overlay, None);
+
+        sign_in(&mut app, "alice");
+        let _ = app.update(Message::SearchToggleFiltersPanel);
+        let _ = app.update(Message::SearchColorsChanged("#123456".into()));
+        let _ = app.update(Message::SwitchToGuest);
+        assert!(app.search_filters_draft.is_none());
+        assert_eq!(app.active_overlay, None);
+
+        // Outside modal, wide inline category/sort continue to submit immediately.
+        let gen_inline = app.search.controller.generation();
+        assert!(
+            app.update(Message::SearchToggleCategory(Category::General))
+                .units()
+                > 0
+        );
+        assert_eq!(app.search.controller.generation(), gen_inline + 1);
+        assert!(
+            app.update(Message::SearchSelectSorting(Sorting::Relevance))
+                .units()
+                > 0
+        );
+        assert_eq!(app.search.controller.generation(), gen_inline + 2);
+    }
+
+    #[test]
+    fn real_widget_tree_tab_and_shift_tab_traversal_across_all_routes() {
+        use iced::advanced::layout::{self, Layout};
+        use iced::advanced::mouse;
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::operation::{self, focusable};
+        use iced::advanced::widget::{Operation, Tree};
+        use iced::keyboard::{Key, Modifiers, key::Named};
+        use iced::{Event, Font, Pixels, Rectangle};
+
+        fn headless_renderer() -> iced::Renderer {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+                .block_on(<iced::Renderer as Headless>::new(
+                    Font::default(),
+                    Pixels(16.0),
+                    Some("tiny-skia"),
+                ))
+                .expect("tiny-skia")
+        }
+
+        fn run_op<T: Send + 'static>(
+            app: &WalloraApp,
+            tree: &mut Tree,
+            renderer: &iced::Renderer,
+            bounds: Size,
+            op: impl Operation<T> + 'static,
+        ) -> Option<T> {
+            let mut ui = app.view();
+            tree.diff(&ui);
+            let mut current: Box<dyn Operation<T>> = Box::new(op);
+            loop {
+                let node = ui.as_widget_mut().layout(
+                    tree,
+                    renderer,
+                    &layout::Limits::new(Size::ZERO, bounds),
+                );
+                {
+                    let mut erased = operation::black_box(current.as_mut());
+                    ui.as_widget_mut()
+                        .operate(tree, Layout::new(&node), renderer, &mut erased);
+                }
+                match current.finish() {
+                    operation::Outcome::None => return None,
+                    operation::Outcome::Some(v) => return Some(v),
+                    operation::Outcome::Chain(next) => current = next,
+                }
+            }
+        }
+
+        fn send_key(
+            app: &WalloraApp,
+            tree: &mut Tree,
+            renderer: &iced::Renderer,
+            bounds: Size,
+            key: Key,
+            modifiers: Modifiers,
+            text: Option<&str>,
+        ) -> (Vec<Message>, bool) {
+            let mut ui = app.view();
+            tree.diff(&ui);
+            let node =
+                ui.as_widget_mut()
+                    .layout(tree, renderer, &layout::Limits::new(Size::ZERO, bounds));
+            let mut messages = Vec::new();
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            let mut clipboard = iced::advanced::clipboard::Null;
+            let event = Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: iced::keyboard::key::Physical::Unidentified(
+                    iced::keyboard::key::NativeCode::Unidentified,
+                ),
+                location: iced::keyboard::Location::Standard,
+                modifiers,
+                text: text.map(Into::into),
+                repeat: false,
+            });
+            ui.as_widget_mut().update(
+                tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                renderer,
+                &mut clipboard,
+                &mut shell,
+                &Rectangle::with_size(bounds),
+            );
+            let captured = shell.is_event_captured();
+            (messages, captured)
+        }
+
+        fn step_tab(
+            app: &WalloraApp,
+            tree: &mut Tree,
+            renderer: &iced::Renderer,
+            bounds: Size,
+            reverse: bool,
+        ) -> Option<Id> {
+            let modifiers = if reverse {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::empty()
+            };
+            let tab_event = Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Tab),
+                modified_key: Key::Named(Named::Tab),
+                physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Tab),
+                location: iced::keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            });
+            let msg = app_keyboard_event(
+                tab_event,
+                iced::event::Status::Ignored,
+                iced::window::Id::unique(),
+            )
+            .expect("Tab maps to focus traversal");
+            match msg {
+                Message::FocusNext => {
+                    run_op(app, tree, renderer, bounds, focusable::focus_next::<()>())
+                }
+                Message::FocusPrevious => run_op(
+                    app,
+                    tree,
+                    renderer,
+                    bounds,
+                    focusable::focus_previous::<()>(),
+                ),
+                _ => panic!("unexpected tab message"),
+            };
+            run_op(
+                app,
+                tree,
+                renderer,
+                bounds,
+                crate::widgets::focus::reveal_focused::<()>(),
+            );
+            run_op(app, tree, renderer, bounds, focusable::find_focused())
+        }
+
+        fn collect_tab_order(app: &WalloraApp, renderer: &iced::Renderer, bounds: Size) -> Vec<Id> {
+            let mut tree = Tree::new(app.view());
+            let mut forward = Vec::new();
+            while let Some(id) = step_tab(app, &mut tree, renderer, bounds, false) {
+                if forward.first() == Some(&id) {
+                    break;
+                }
+                if forward.contains(&id) {
+                    break;
+                }
+                forward.push(id);
+                assert!(forward.len() < 120, "unexpectedly long focus cycle");
+            }
+            // Verify reverse Shift+Tab walks backward through the exact same sequence.
+            let mut backward = Vec::new();
+            for _ in 0..forward.len() {
+                if let Some(id) = step_tab(app, &mut tree, renderer, bounds, true) {
+                    backward.push(id);
+                }
+            }
+            if !forward.is_empty() {
+                let expected_rev: Vec<Id> = forward.iter().rev().cloned().collect();
+                assert_eq!(backward, expected_rev, "Shift+Tab must mirror forward Tab");
+            }
+            forward
+        }
+
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let renderer = headless_renderer();
+        let wide = Size::new(1280.0, 800.0);
+        let _ = app.update(Message::WindowResized(wide));
+
+        // 1. Search (wide) visits header, query, Search, Clear, Filters, inline category & sort, gallery!
+        let _ = app.update(Message::Navigate(Route::Search));
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Search,
+            1,
+            Ok(sample_page(&["s1", "s2", "s3"], 1, 1, None)),
+        );
+        let search_order = collect_tab_order(&app, &renderer, wide);
+        assert_eq!(
+            search_order,
+            vec![
+                Id::new("window-close"),
+                Id::new("window-minimize"),
+                Id::new("window-maximize"),
+                app.header_ids.home.clone(),
+                app.header_ids.search.clone(),
+                app.header_ids.collections.clone(),
+                app.header_ids.wallhaven_hub_button.clone(),
+                app.header_ids.account.clone(),
+                app.header_ids.settings.clone(),
+                app.header_ids.sidebar_toggle.clone(),
+                app.header_ids.spotlight_button.clone(),
+                Id::new("gallery-zoom-slider"),
+                app.header_ids.tile_fit_toggle.clone(),
+                app.header_ids.shortcut_help_button.clone(),
+                app.header_ids.inspector_toggle.clone(),
+                app.search_input_ids.query.clone(),
+                app.search_button_id.clone(),
+                app.search_clear_button_id.clone(),
+                app.search_filters_button_id.clone(),
+                Id::new("search-inline-cat-general"),
+                Id::new("search-inline-cat-anime"),
+                Id::new("search-inline-cat-people"),
+                Id::new("search-inline-sort-latest"),
+                Id::new("search-inline-sort-relevance"),
+                Id::new("search-inline-sort-toplist"),
+                Id::new("search-inline-sort-random"),
+                app.search.focus_id.clone(),
+            ]
+        );
+
+        // Text editing on query preserves Space without triggering buttons; Enter on inline pill activates once.
+        let mut search_tree = Tree::new(app.view());
+        run_op(
+            &app,
+            &mut search_tree,
+            &renderer,
+            wide,
+            focusable::focus::<()>(app.search_input_ids.query.clone()),
+        );
+        let (typed_msgs, _) = send_key(
+            &app,
+            &mut search_tree,
+            &renderer,
+            wide,
+            Key::Named(Named::Space),
+            Modifiers::empty(),
+            Some(" "),
+        );
+        assert_eq!(typed_msgs.len(), 1);
+        assert!(matches!(&typed_msgs[0], Message::SearchQueryChanged(s) if s == " "));
+
+        run_op(
+            &app,
+            &mut search_tree,
+            &renderer,
+            wide,
+            focusable::focus::<()>(Id::new("search-inline-cat-anime")),
+        );
+        let (pill_msgs, captured) = send_key(
+            &app,
+            &mut search_tree,
+            &renderer,
+            wide,
+            Key::Named(Named::Space),
+            Modifiers::empty(),
+            Some(" "),
+        );
+        assert!(captured);
+        assert_eq!(pill_msgs.len(), 1);
+        assert!(matches!(
+            pill_msgs[0],
+            Message::SearchToggleCategory(Category::Anime)
+        ));
+
+        // 2. Search Filters overlay isolates background and traverses modal controls forward & backward.
+        let _ = app.update(Message::SearchToggleFiltersPanel);
+        let _ = app.update(Message::SearchSelectSorting(Sorting::Toplist));
+        let modal_order = collect_tab_order(&app, &renderer, wide);
+        assert!(modal_order.contains(&app.search_filters_close_focus_id));
+        assert!(modal_order.contains(&Id::new("search-modal-cat-general")));
+        assert!(modal_order.contains(&Id::new("search-modal-purity-sfw")));
+        assert!(modal_order.contains(&Id::new("search-modal-sort-toplist")));
+        assert!(modal_order.contains(&Id::new("search-modal-order-asc")));
+        assert!(modal_order.contains(&Id::new("search-modal-range-1M")));
+        assert!(modal_order.contains(&app.search_input_ids.atleast));
+        assert!(modal_order.contains(&app.search_input_ids.resolutions));
+        assert!(modal_order.contains(&app.search_input_ids.ratios));
+        assert!(modal_order.contains(&app.search_input_ids.colors));
+        assert!(modal_order.contains(&Id::new("search-modal-ai-handoff")));
+        assert!(modal_order.contains(&app.search_filters_apply_focus_id));
+        assert!(modal_order.contains(&app.search_filters_clear_focus_id));
+        assert!(modal_order.contains(&app.search_filters_cancel_focus_id));
+        assert!(!modal_order.contains(&app.header_ids.home));
+        let _ = app.update(Message::DismissOverlay);
+
+        // 3. Search empty & error paths expose Refresh, Clear filters, Retry, Open Account, Similarity hand-off.
+        let _ = app.update(Message::SearchQueryChanged("nomatch".into()));
+        let _ = app.update(Message::SearchSubmit);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Search,
+            1,
+            Ok(sample_page(&[], 1, 1, None)),
+        );
+        assert_eq!(*app.search.controller.status(), DiscoveryStatus::Empty);
+        let empty_order = collect_tab_order(&app, &renderer, wide);
+        assert!(empty_order.contains(&Id::from("gallery-Search-empty-refresh")));
+        assert!(empty_order.contains(&app.search_clear_filters_focus_id));
+
+        let _ = app.update(Message::DetailMoreLikeThis(WallpaperId::new("sim9")));
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Search,
+            1,
+            Err(ProviderError::Forbidden),
+        );
+        let err_order = collect_tab_order(&app, &renderer, wide);
+        assert!(err_order.contains(&app.search.retry_focus_id));
+        assert!(err_order.contains(&Id::from("gallery-Search-similar-handoff")));
+
+        // 4. Browse (Home) includes tabs, Refresh, Toplist range, gallery, and On Wallhaven cards.
+        let _ = app.update(Message::Navigate(Route::Home));
+        let _ = app.update(Message::HomeSelectToplist);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(&["h1", "h2"], 1, 1, None)),
+        );
+        let _ = app.update(Message::HomeToggleSiteGaps);
+        let home_order = collect_tab_order(&app, &renderer, wide);
+        assert!(home_order.contains(&Id::new("home-tab-latest")));
+        assert!(home_order.contains(&Id::new("home-tab-toplist")));
+        assert!(home_order.contains(&Id::new("home-range-1M")));
+        assert!(home_order.contains(&Id::new("home-refresh")));
+        assert!(home_order.contains(&app.home.focus_id));
+        assert!(home_order.contains(&Id::new("home-site-gaps-toggle")));
+        assert!(home_order.contains(&Id::new("home-site-gap-hot")));
+
+        // 5. Detail traverses Back, Refresh, Save, More like this, Copy, Favorite, Uploader, Tags, Website tools,
+        //    and Save focus/return restores Save button focus after cancel or completion.
+        let mut detail_w = sample_detail_wallpaper("dt1", Purity::Sfw);
+        detail_w.short_url = Some("https://whvn.cc/dt1".to_string());
+        let _ = app.open_detail(
+            detail_w.id.clone(),
+            Some(detail_w.clone()),
+            GalleryKind::Home,
+        );
+        if let Some(detail) = &mut app.detail {
+            detail.metadata = DetailMetadataState::Loaded(Box::new(detail_w.clone()));
+            detail.preview = DetailPreviewState::Failed {
+                message: "boom".into(),
+            };
+        }
+        let detail_order = collect_tab_order(&app, &renderer, wide);
+        assert!(detail_order.contains(&app.detail_back_focus_id));
+        assert!(detail_order.contains(&Id::new("detail-refresh")));
+        assert!(detail_order.contains(&Id::new("detail-preview-retry")));
+        assert!(detail_order.contains(&app.detail_save_focus_id));
+        assert!(detail_order.contains(&Id::new("detail-more-like-this")));
+        assert!(detail_order.contains(&Id::new("detail-copy-page")));
+        assert!(detail_order.contains(&Id::new("detail-copy-original")));
+        assert!(detail_order.contains(&Id::new("detail-copy-short")));
+        assert!(detail_order.contains(&Id::new("detail-favorite-handoff")));
+        assert!(detail_order.contains(&Id::new("detail-uploader")));
+        assert!(detail_order.contains(&Id::new("detail-tag-42")));
+        assert!(detail_order.contains(&Id::new("detail-tag-moderation-handoff")));
+        assert!(detail_order.contains(&Id::new("detail-handoff-crop")));
+        assert!(detail_order.contains(&Id::new("detail-handoff-similar")));
+
+        assert!(app.update(Message::DetailDownloadOriginal).units() > 0);
+        let scope = app.session.scope();
+        let op_id = match &app.detail.as_ref().unwrap().download {
+            DetailDownloadState::PickingLocation { op_id, .. } => *op_id,
+            _ => panic!("expected PickingLocation"),
+        };
+        let save_return_task = app.update(Message::DetailSavePathPicked {
+            op_id,
+            scope,
+            id: WallpaperId::new("dt1"),
+            path: None,
+        });
+        assert!(save_return_task.units() > 0);
+
+        // Detail metadata error card exposes Retry + Open Account for guests, and active download
+        // exposes Cancel and returns focus to Save original when cancelled or finished.
+        if let Some(detail) = &mut app.detail {
+            detail.metadata = DetailMetadataState::Failed {
+                summary: Some(detail_w.clone()),
+                error: ProviderError::Unauthorized,
+            };
+        }
+        let detail_err_order = collect_tab_order(&app, &renderer, wide);
+        assert!(detail_err_order.contains(&Id::new("detail-metadata-retry")));
+        assert!(detail_err_order.contains(&Id::new("detail-metadata-open-account")));
+
+        if let Some(detail) = &mut app.detail {
+            let (tx, _rx) = tokio::sync::oneshot::channel::<()>();
+            let cancel_token = CancelToken::new();
+            let dl_task = Task::perform(
+                async move {
+                    let _ = tx;
+                },
+                |_| Message::DetailCancelDownload,
+            );
+            let (_, handle) = dl_task.abortable();
+            detail.metadata = DetailMetadataState::Loaded(Box::new(detail_w));
+            detail.download = DetailDownloadState::Downloading {
+                op_id: 999,
+                scope: app.session.scope(),
+                target: std::path::PathBuf::from("wall.png"),
+                bytes_written: 100,
+                total_bytes: Some(200),
+                cancel: cancel_token,
+                handle: handle.abort_on_drop(),
+            };
+        }
+        let detail_dl_order = collect_tab_order(&app, &renderer, wide);
+        assert!(detail_dl_order.contains(&Id::new("detail-cancel-download")));
+        assert!(!detail_dl_order.contains(&app.detail_save_focus_id));
+        let cancel_task = app.update(Message::DetailCancelDownload);
+        assert!(cancel_task.units() > 0);
+        let detail_after_cancel_order = collect_tab_order(&app, &renderer, wide);
+        assert!(detail_after_cancel_order.contains(&app.detail_save_focus_id));
+
+        // 6. Collections, Tag, Uploader, Account, Settings all have full Tab/Shift+Tab traversal.
+        let _ = app.update(Message::Navigate(Route::Collections));
+        let _ = app.update(Message::CollectionsUsernameChanged("curator".into()));
+        let _ = app.update(Message::CollectionsLoadUser);
+        let _ = deliver_collection_list(
+            &mut app,
+            "curator",
+            Ok(vec![CollectionSummary {
+                id: 77,
+                label: "Nature".into(),
+                views: 5,
+                public: true,
+                count: 2,
+            }]),
+        );
+        let _ = app.update(Message::CollectionsSelectUserCollection(77));
+        let _ = deliver_collection_items(&mut app, 1, Ok(sample_page(&["c1"], 1, 1, None)));
+        let collections_order = collect_tab_order(&app, &renderer, wide);
+        assert!(collections_order.contains(&Id::new("collections-signed-out-account")));
+        assert!(collections_order.contains(&app.collections_username_input_id));
+        assert!(collections_order.contains(&Id::new("collections-load-user")));
+        assert!(collections_order.contains(&Id::new("collections-user-item-77")));
+        assert!(collections_order.contains(&Id::new("collections-manage-handoff")));
+        assert!(collections_order.contains(&Id::new("collections-main-refresh")));
+        assert!(collections_order.contains(&Id::new("collections-purity-sfw")));
+        assert!(collections_order.contains(&app.collections.focus_id));
+
+        let _ = app.open_tag_route(42, Some("mountains".into()));
+        let _ = deliver_tag_page(&mut app, 1, Ok(sample_page(&["t1"], 1, 1, None)));
+        let tag_order = collect_tab_order(&app, &renderer, wide);
+        assert!(tag_order.contains(&Id::new("tag-back")));
+        assert!(tag_order.contains(&Id::new("tag-search-this-tag")));
+        assert!(tag_order.contains(&Id::new("tag-refresh")));
+        assert!(tag_order.contains(&Id::new("tag-directory-handoff")));
+        assert!(tag_order.contains(&Id::new("tag-filter-purity-sfw")));
+        assert!(tag_order.contains(&Id::new("tag-filter-sort-toplist")));
+        assert!(tag_order.contains(&app.tag.focus_id));
+
+        let _ = app.open_uploader_route("alice");
+        let _ = deliver_uploader_page(&mut app, 1, Ok(sample_page(&["u1"], 1, 1, None)));
+        let uploader_order = collect_tab_order(&app, &renderer, wide);
+        assert!(uploader_order.contains(&Id::new("uploader-back")));
+        assert!(uploader_order.contains(&Id::new("uploader-view-public-collections")));
+        assert!(uploader_order.contains(&Id::new("uploader-search-uploads")));
+        assert!(uploader_order.contains(&Id::new("uploader-refresh")));
+        assert!(uploader_order.contains(&Id::new("uploader-profile-handoff")));
+        assert!(uploader_order.contains(&Id::new("uploader-filter-sort-views")));
+        assert!(uploader_order.contains(&app.uploader.focus_id));
+
+        let _ = app.update(Message::Navigate(Route::Account));
+        let account_guest_order = collect_tab_order(&app, &renderer, wide);
+        assert!(account_guest_order.contains(&Id::new("account-username-input")));
+        assert!(account_guest_order.contains(&Id::new("account-api-key-input")));
+        assert!(account_guest_order.contains(&Id::new("account-sign-in")));
+
+        sign_in(&mut app, "alice");
+        let account_signed_in_order = collect_tab_order(&app, &renderer, wide);
+        assert!(account_signed_in_order.contains(&Id::new("account-refresh-verify")));
+        assert!(account_signed_in_order.contains(&Id::new("account-switch-to-guest")));
+        assert!(account_signed_in_order.contains(&Id::new("account-sign-out")));
+        assert!(account_signed_in_order.contains(&Id::new("account-open-collections")));
+
+        let _ = app.update(Message::Navigate(Route::Settings));
+        let _ = app.update(Message::ProxyModeSelected(ProxyModeChoice::Manual));
+        let settings_order = collect_tab_order(&app, &renderer, wide);
+        assert!(settings_order.contains(&Id::new("settings-open-upstream")));
+        assert!(settings_order.contains(&Id::new("settings-proxy-system")));
+        assert!(settings_order.contains(&Id::new("settings-proxy-manual")));
+        assert!(settings_order.contains(&Id::new("settings-proxy-url-input")));
+        assert!(settings_order.contains(&Id::new("settings-apply-proxy")));
+        assert!(settings_order.contains(&Id::new("settings-cache-cap-input")));
+        assert!(settings_order.contains(&Id::new("settings-apply-cache-cap")));
+
+        struct FocusVisibility {
+            target: Id,
+            viewport: Option<(Rectangle, iced::Vector)>,
+            bounds: Option<Rectangle>,
+        }
+        impl Operation<bool> for FocusVisibility {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<bool>)) {
+                visit(self);
+            }
+
+            fn scrollable(
+                &mut self,
+                _id: Option<&Id>,
+                bounds: Rectangle,
+                _content_bounds: Rectangle,
+                translation: iced::Vector,
+                _state: &mut dyn operation::Scrollable,
+            ) {
+                self.viewport = Some((bounds, translation));
+            }
+
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                bounds: Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if id == Some(&self.target) && state.is_focused() {
+                    self.bounds = Some(bounds);
+                }
+            }
+
+            fn finish(&self) -> operation::Outcome<bool> {
+                let (Some((viewport, translation)), Some(bounds)) = (self.viewport, self.bounds)
+                else {
+                    return operation::Outcome::None;
+                };
+                let top = bounds.y - translation.y;
+                operation::Outcome::Some(
+                    top >= viewport.y && top + bounds.height <= viewport.y + viewport.height,
+                )
+            }
+        }
+
+        let compact = Size::new(720.0, 370.0);
+        let _ = app.update(Message::WindowResized(compact));
+        let compact_settings_order = collect_tab_order(&app, &renderer, compact);
+        let mut settings_tree = Tree::new(app.view());
+        let target = Id::new("settings-apply-cache-cap");
+        let count = compact_settings_order
+            .iter()
+            .position(|id| id == &target)
+            .expect("cache action is in the compact tab order");
+        for _ in 0..=count {
+            step_tab(&app, &mut settings_tree, &renderer, compact, false);
+        }
+        assert_eq!(
+            run_op(
+                &app,
+                &mut settings_tree,
+                &renderer,
+                compact,
+                FocusVisibility {
+                    target,
+                    viewport: None,
+                    bounds: None,
+                },
+            ),
+            Some(true),
+            "Tab must reveal the focused control within its clipped Settings pane",
+        );
+
+        let short = Size::new(425.0, 240.0);
+        let _ = app.update(Message::WindowResized(short));
+        let _ = app.update(Message::OpenSpotlight);
+        let mut spotlight_tree = Tree::new(app.view());
+        let target = Id::new("spotlight-go-settings");
+        let order = collect_tab_order(&app, &renderer, short);
+        let index = order.iter().position(|id| id == &target).unwrap();
+        for _ in 0..=index {
+            step_tab(&app, &mut spotlight_tree, &renderer, short, false);
+        }
+        assert_eq!(
+            run_op(
+                &app,
+                &mut spotlight_tree,
+                &renderer,
+                short,
+                FocusVisibility {
+                    target,
+                    viewport: None,
+                    bounds: None,
+                }
+            ),
+            Some(true),
+            "Tab must reveal the final Spotlight action in a short window",
+        );
+    }
+
+    #[test]
+    fn compact_navigation_geometry_with_long_username_and_overflow_menu() {
+        use iced::advanced::layout::{self, Layout};
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::operation::{self, Focusable};
+        use iced::advanced::widget::{Operation, Tree};
+        use iced::{Font, Pixels, Rectangle};
+
+        struct FindBounds {
+            target: Id,
+            found: Option<Rectangle>,
+        }
+
+        impl Operation<Rectangle> for FindBounds {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Rectangle>)) {
+                operate(self);
+            }
+
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                bounds: Rectangle,
+                _state: &mut dyn Focusable,
+            ) {
+                if id == Some(&self.target) {
+                    self.found = Some(bounds);
+                }
+            }
+
+            fn finish(&self) -> operation::Outcome<Rectangle> {
+                match self.found {
+                    Some(bounds) => operation::Outcome::Some(bounds),
+                    None => operation::Outcome::None,
+                }
+            }
+        }
+
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(<iced::Renderer as Headless>::new(
+                Font::default(),
+                Pixels(16.0),
+                Some("tiny-skia"),
+            ))
+            .expect("tiny-skia");
+
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let long_username = "extremely_long_wallhaven_username_that_must_ellipsize_cleanly";
+        sign_in(&mut app, long_username);
+
+        let measure_id = |app: &WalloraApp, size: Size, target: Id| -> Option<Rectangle> {
+            let mut ui = app.view();
+            let mut tree = Tree::new(&ui);
+            let node = ui.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, size),
+            );
+            let mut op = FindBounds {
+                target,
+                found: None,
+            };
+            {
+                let mut erased = operation::black_box(&mut op);
+                ui.as_widget_mut()
+                    .operate(&mut tree, Layout::new(&node), &renderer, &mut erased);
+            }
+            match op.finish() {
+                operation::Outcome::Some(rect) => Some(rect),
+                _ => None,
+            }
+        };
+
+        for width in [640.0_f32, 720.0, 760.0, 1040.0, 1280.0] {
+            let size = Size::new(width, 400.0);
+            let _ = app.update(Message::WindowResized(size));
+            let gutter = app.layout.horizontal_gutter;
+            let header_h = app.layout.header_height;
+
+            let rects: Vec<(&str, Rectangle)> = [
+                ("Browse", app.header_ids.home.clone()),
+                ("Search", app.header_ids.search.clone()),
+                ("Collections", app.header_ids.collections.clone()),
+                ("Account", app.header_ids.account.clone()),
+                ("Settings", app.header_ids.settings.clone()),
+            ]
+            .into_iter()
+            .map(|(label, id)| {
+                let rect = measure_id(&app, size, id)
+                    .unwrap_or_else(|| panic!("{label} missing at width {width}"));
+                (label, rect)
+            })
+            .collect();
+
+            if app.layout.sidebar_visible {
+                for pair in rects.windows(2) {
+                    let (prev_label, prev) = pair[0];
+                    let (next_label, next) = pair[1];
+                    assert!(
+                        prev.y + prev.height <= next.y + 0.5,
+                        "{prev_label} overlaps {next_label} in sidebar at width {width}: {prev:?} vs {next:?}"
+                    );
+                }
+                for (label, rect) in &rects {
+                    assert!(
+                        rect.x >= 0.0 && rect.x + rect.width <= SIDEBAR_WIDTH + 0.5,
+                        "{label} exceeded sidebar width at {width}: {rect:?}"
+                    );
+                }
+            } else {
+                let first_y = rects[0].1.y;
+                for pair in rects.windows(2) {
+                    let (prev_label, prev) = pair[0];
+                    let (next_label, next) = pair[1];
+                    assert!(
+                        prev.x + prev.width <= next.x + 0.5,
+                        "{prev_label} overlaps {next_label} at width {width}: {prev:?} vs {next:?}"
+                    );
+                    assert!(
+                        (next.y - first_y).abs() < 1.0,
+                        "{next_label} wrapped to a second row at width {width}: {next:?}"
+                    );
+                }
+                for (label, rect) in &rects {
+                    assert!(
+                        rect.x >= gutter - 0.5
+                            && rect.x + rect.width <= width - gutter + 0.5
+                            && rect.y + rect.height <= header_h + 0.5,
+                        "{label} exceeded header budget at width {width}: {rect:?} (gutter={gutter}, header_h={header_h})"
+                    );
+                }
+                let account_rect = rects[3].1;
+                assert!(
+                    account_rect.width < 220.0,
+                    "long username expanded Account button too far at {width}: {account_rect:?}"
+                );
+            }
+        }
+
+        // Narrow overflow width (< HEADER_SETTINGS_INLINE_MIN_WIDTH) moves Settings behind Menu
+        // while keeping Browse, Search, Collections, and Account visible.
+        let narrow = Size::new(520.0, 400.0);
+        let _ = app.update(Message::WindowResized(narrow));
+        assert!(app.layout.show_settings_in_menu());
+        for (label, id) in [
+            ("Browse", app.header_ids.home.clone()),
+            ("Search", app.header_ids.search.clone()),
+            ("Collections", app.header_ids.collections.clone()),
+            ("Account", app.header_ids.account.clone()),
+            ("Menu", app.header_ids.compact_menu_button.clone()),
+        ] {
+            let rect = measure_id(&app, narrow, id)
+                .unwrap_or_else(|| panic!("{label} missing in narrow header"));
+            assert!(
+                rect.x + rect.width <= narrow.width - app.layout.horizontal_gutter + 0.5,
+                "{label} overflows narrow header: {rect:?}"
+            );
+        }
+        assert!(measure_id(&app, narrow, app.header_ids.settings.clone()).is_none());
+
+        let _ = app.update(Message::ToggleCompactMenu);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::CompactMenu));
+        assert!(measure_id(&app, narrow, app.header_ids.compact_menu_settings.clone()).is_some());
+        let _ = app.update(Message::EscapePressed { captured: false });
+        assert_eq!(app.active_overlay, None);
+    }
+
+    #[test]
+    fn renew_audit_settings_controls_register_keyboard_focus() {
+        use iced::advanced::layout::{self, Layout};
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::operation::{self, Focusable};
+        use iced::advanced::widget::{Operation, Tree};
+        use iced::{Font, Pixels, Rectangle};
+
+        #[derive(Default)]
+        struct Ids(Vec<Id>);
+        impl Operation for Ids {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                _bounds: Rectangle,
+                _state: &mut dyn Focusable,
+            ) {
+                self.0.extend(id.cloned());
+            }
+        }
+
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(<iced::Renderer as Headless>::new(
+                Font::default(),
+                Pixels(16.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let _ = app.update(Message::Navigate(Route::Settings));
+        let size = Size::new(425.0, 280.0);
+        let _ = app.update(Message::WindowResized(size));
+        let mut ui = app.view();
+        let mut tree = Tree::new(&ui);
+        let node =
+            ui.as_widget_mut()
+                .layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        let mut ids = Ids::default();
+        ui.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::black_box(&mut ids),
+        );
+        for id in [
+            "settings-ui-scale",
+            "settings-motion-toggle",
+            "settings-always-show-meta",
+        ] {
+            assert!(
+                ids.0.contains(&Id::new(id)),
+                "missing keyboard control {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn renew_review_caption_controls_are_visible_and_tab_activatable_at_all_widths() {
+        use iced::advanced::layout::{self, Layout};
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::operation::{self, Focusable};
+        use iced::advanced::widget::{Operation, Tree};
+        use iced::keyboard::{Key, Modifiers, key::Named};
+        use iced::{Event, Font, Pixels, Rectangle};
+
+        #[derive(Default)]
+        struct Focused(Option<(Id, Rectangle)>);
+        impl Operation for Focused {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+                if state.is_focused() {
+                    self.0 = id.cloned().map(|id| (id, bounds));
+                }
+            }
+        }
+
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(<iced::Renderer as Headless>::new(
+                Font::default(),
+                Pixels(16.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        for width in [425.0, 520.0, 600.0, 760.0, 1280.0] {
+            let size = Size::new(width, 360.0);
+            let _ = app.update(Message::WindowResized(size));
+            let mut ui = app.view();
+            let mut tree = Tree::new(&ui);
+            let node = ui.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, size),
+            );
+            for (name, expected) in [
+                ("window-close", Message::WindowCloseRequested),
+                ("window-minimize", Message::WindowMinimizeRequested),
+                ("window-maximize", Message::WindowToggleMaximizeRequested),
+            ] {
+                let mut next = operation::focusable::focus_next();
+                ui.as_widget_mut()
+                    .operate(&mut tree, Layout::new(&node), &renderer, &mut next);
+                if let operation::Outcome::Chain(mut apply) = next.finish() {
+                    ui.as_widget_mut().operate(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        apply.as_mut(),
+                    );
+                }
+                let mut focused = Focused::default();
+                ui.as_widget_mut()
+                    .operate(&mut tree, Layout::new(&node), &renderer, &mut focused);
+                let (id, bounds) = focused.0.expect("Tab should focus a caption control");
+                assert_eq!(id, Id::new(name), "width {width}");
+                assert!(
+                    bounds.x >= 5.0 && bounds.y >= 5.0 && bounds.x + bounds.width <= width - 5.0
+                );
+                assert!(bounds.width >= 28.0 && bounds.height >= 28.0, "{bounds:?}");
+
+                let key = Key::Named(Named::Enter);
+                let mut messages = Vec::new();
+                let mut shell = iced::advanced::Shell::new(&mut messages);
+                ui.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                        key: key.clone(),
+                        modified_key: key,
+                        physical_key: iced::keyboard::key::Physical::Code(
+                            iced::keyboard::key::Code::Enter,
+                        ),
+                        location: iced::keyboard::Location::Standard,
+                        modifiers: Modifiers::empty(),
+                        text: None,
+                        repeat: false,
+                    }),
+                    Layout::new(&node),
+                    iced::mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut shell,
+                    &Rectangle::with_size(size),
+                );
+                assert!(shell.is_event_captured());
+                assert_eq!(messages.len(), 1);
+                assert_eq!(
+                    std::mem::discriminant(&messages[0]),
+                    std::mem::discriminant(&expected)
+                );
+            }
+        }
+    }
+
+    struct ResizeViewport {
+        id: Option<Id>,
+        scroll_to: Option<f32>,
+        offset: Option<f32>,
+    }
+
+    impl iced::advanced::widget::Operation for ResizeViewport {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+            visit(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            _: iced::Rectangle,
+            _: iced::Rectangle,
+            translation: iced::Vector,
+            state: &mut dyn iced::advanced::widget::operation::Scrollable,
+        ) {
+            if self.offset.is_none() && id == self.id.as_ref() {
+                self.offset = Some(translation.y);
+                if let Some(y) = self.scroll_to {
+                    state.scroll_to(AbsoluteOffset {
+                        x: None,
+                        y: Some(y),
+                    });
+                }
+            }
+        }
+    }
+
+    struct ResizeHarness {
+        tree: iced::advanced::widget::Tree,
+        renderer: iced::Renderer,
+        viewport: Option<Id>,
+        focus: Id,
+    }
+
+    impl ResizeHarness {
+        fn new(app: &WalloraApp, viewport: Option<Id>, focus: Id) -> Self {
+            use iced::advanced::renderer::Headless;
+
+            Self {
+                tree: iced::advanced::widget::Tree::new(app.view()),
+                renderer: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(<iced::Renderer as Headless>::new(
+                        iced::Font::default(),
+                        iced::Pixels(16.0),
+                        Some("tiny-skia"),
+                    ))
+                    .unwrap(),
+                viewport,
+                focus,
+            }
+        }
+
+        fn operate<T: Send + 'static>(
+            &mut self,
+            app: &WalloraApp,
+            op: &mut impl iced::advanced::widget::Operation<T>,
+        ) {
+            use iced::advanced::layout::{Layout, Limits};
+
+            let size = Size::new(app.layout.window_width, app.layout.window_height);
+            let mut view = app.view();
+            self.tree.diff(&view);
+            let widget = view.as_widget_mut();
+            let node = widget.layout(
+                &mut self.tree,
+                &self.renderer,
+                &Limits::new(Size::ZERO, size),
+            );
+            widget.operate(
+                &mut self.tree,
+                Layout::new(&node),
+                &self.renderer,
+                &mut iced::advanced::widget::operation::black_box(op),
+            );
+        }
+
+        fn set_state(&mut self, app: &WalloraApp, offset: f32) {
+            use iced::advanced::widget::operation::focusable;
+
+            self.operate(app, &mut focusable::focus::<()>(self.focus.clone()));
+            self.operate(
+                app,
+                &mut ResizeViewport {
+                    id: self.viewport.clone(),
+                    scroll_to: Some(offset),
+                    offset: None,
+                },
+            );
+        }
+
+        fn focused_ids(&mut self, app: &WalloraApp) -> Vec<Id> {
+            use iced::advanced::widget::operation::Focusable;
+
+            #[derive(Default)]
+            struct FocusOwners(Vec<Id>);
+
+            impl iced::advanced::widget::Operation for FocusOwners {
+                fn traverse(
+                    &mut self,
+                    visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+                ) {
+                    visit(self);
+                }
+
+                fn focusable(
+                    &mut self,
+                    id: Option<&Id>,
+                    _: iced::Rectangle,
+                    state: &mut dyn Focusable,
+                ) {
+                    if state.is_focused() {
+                        self.0
+                            .push(id.expect("focused controls have stable IDs").clone());
+                    }
+                }
+            }
+
+            let mut owners = FocusOwners::default();
+            self.operate(app, &mut owners);
+            owners.0
+        }
+
+        fn assert_state(&mut self, app: &WalloraApp, offset: f32) {
+            use iced::advanced::widget::operation::focusable;
+            use iced::advanced::widget::{Operation, operation::Outcome};
+
+            let mut viewport = ResizeViewport {
+                id: self.viewport.clone(),
+                scroll_to: None,
+                offset: None,
+            };
+            self.operate(app, &mut viewport);
+            let mut focus = focusable::find_focused();
+            self.operate(app, &mut focus);
+            let focused = match focus.finish() {
+                Outcome::Some(id) => Some(id),
+                _ => None,
+            };
+            assert_eq!(
+                (viewport.offset, focused),
+                (Some(offset), Some(self.focus.clone())),
+                "{:?} at {}×{} (maximized: {})",
+                app.route,
+                app.layout.window_width,
+                app.layout.window_height,
+                app.window_maximized,
+            );
+        }
+    }
+
+    fn prepare_resize_search(app: &mut WalloraApp) {
+        let _ = app.update(Message::WindowResized(Size::new(1280.0, 550.0)));
+        let _ = app.update(Message::Navigate(Route::Search));
+        let ids: Vec<_> = (0..60).map(|i| format!("w{i}")).collect();
+        let refs: Vec<_> = ids.iter().map(String::as_str).collect();
+        let _ = deliver_page(
+            app,
+            GalleryKind::Search,
+            1,
+            Ok(sample_page(&refs, 1, 1, None)),
+        );
+    }
+
+    #[test]
+    fn renew_review_warm_refresh_clamps_virtual_rows_to_viewport() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        prepare_resize_search(&mut app);
+        let kind = GalleryKind::Search;
+        let size = Size::new(1280.0, 900.0);
+        let _ = app.update(Message::WindowResized(size));
+        let metrics = app.gallery_metrics(kind).clone();
+        let offset = metrics.total_content_height(60) - metrics.viewport_height - 50.0;
+        let _ = app.update(Message::GalleryScrolled {
+            kind,
+            offset_y: offset,
+            viewport_width: metrics.avail_width,
+            viewport_height: metrics.viewport_height,
+            content_height: metrics.total_content_height(60),
+        });
+        assert!(app.gallery_metrics(kind).visible_item_range(60).start > 0);
+        let mut ui = ResizeHarness::new(
+            &app,
+            Some(app.gallery_scrollable_id(kind).clone()),
+            app.gallery_focus_id(kind).clone(),
+        );
+        ui.set_state(&app, offset);
+        ui.assert_state(&app, offset);
+
+        let _ = app.update(Message::GalleryRefresh(kind));
+        let _ = deliver_page(
+            &mut app,
+            kind,
+            1,
+            Ok(sample_page(
+                &["w0", "w1", "w2", "w3", "w4", "w5"],
+                1,
+                1,
+                None,
+            )),
+        );
+        ui.assert_state(&app, 0.0);
+        assert_eq!(app.gallery_metrics(kind).visible_item_range(6), 0..6);
+        assert_eq!(app.gallery_metrics(kind).scroll_y, 0.0);
+    }
+
+    #[test]
+    fn renew_review_detail_status_transitions_keep_metadata_scroll_and_focus() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let wide = Size::new(1280.0, 500.0);
+        let _ = app.update(Message::WindowResized(wide));
+        let wp = sample_detail_wallpaper("dt1", Purity::Sfw);
+        let _ = app.open_detail(wp.id.clone(), Some(wp.clone()), GalleryKind::Home);
+        app.detail.as_mut().unwrap().metadata = DetailMetadataState::Loaded(Box::new(wp.clone()));
+        let mut ui = ResizeHarness::new(
+            &app,
+            Some(Id::new("detail-metadata-scroll")),
+            Id::new("detail-more-like-this"),
+        );
+        ui.set_state(&app, 100.0);
+        for size in [wide, Size::new(720.0, 370.0)] {
+            let _ = app.update(Message::WindowResized(size));
+            for connectivity in [CacheConnectivity::Offline, CacheConnectivity::Online] {
+                app.set_connectivity(connectivity);
+                ui.assert_state(&app, 100.0);
+            }
+            for error in [
+                ProviderError::Network,
+                ProviderError::RateLimited { retry_after: None },
+            ] {
+                app.detail.as_mut().unwrap().metadata = DetailMetadataState::Failed {
+                    summary: Some(wp.clone()),
+                    error,
+                };
+                ui.assert_state(&app, 100.0);
+                app.detail.as_mut().unwrap().metadata =
+                    DetailMetadataState::Loaded(Box::new(wp.clone()));
+                ui.assert_state(&app, 100.0);
+            }
+        }
+    }
+
+    #[test]
+    fn renew_review_spotlight_dismissal_clears_dormant_inspector_focus() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let wide = Size::new(1440.0, 390.0);
+        let _ = app.update(Message::WindowResized(wide));
+        let _ = app.update(Message::Navigate(Route::Search));
+        let mut page = sample_page(&["dt1"], 1, 1, None);
+        page.data[0] = sample_detail_wallpaper("dt1", Purity::Sfw);
+        let _ = deliver_page(&mut app, GalleryKind::Search, 1, Ok(page));
+        let _ = app.update(Message::ToggleInspector);
+        app.set_gallery_selected(GalleryKind::Search, Some(0));
+        use iced::advanced::widget::operation::focusable;
+
+        let trigger = app.header_ids.spotlight_button.clone();
+        for (width, return_focus) in [
+            (1080.0, trigger.clone()),
+            (1000.0, app.header_ids.search.clone()),
+        ] {
+            let tag = Id::new("inspector-tag-42");
+            let mut ui = ResizeHarness::new(&app, Some(Id::new("inspector-scroll")), tag.clone());
+            ui.set_state(&app, 100.0);
+            assert_eq!(ui.focused_ids(&app), [tag]);
+
+            let _ = app.update(Message::OpenSpotlight);
+            ui.operate(
+                &app,
+                &mut focusable::focus::<()>(app.spotlight_input_id.clone()),
+            );
+            assert_eq!(
+                ui.focused_ids(&app),
+                std::slice::from_ref(&app.spotlight_input_id)
+            );
+            let _ = app.update(Message::WindowResized(Size::new(width, 390.0)));
+            assert!(!app.layout.inspector_docked);
+            assert_eq!(
+                ui.focused_ids(&app),
+                std::slice::from_ref(&app.spotlight_input_id)
+            );
+
+            assert!(app.update(Message::DismissOverlay).units() > 0);
+            assert_eq!(app.overlay_return_focus(trigger.clone()), return_focus);
+            ui.operate(&app, &mut focusable::focus::<()>(return_focus.clone()));
+            assert_eq!(ui.focused_ids(&app), std::slice::from_ref(&return_focus));
+            let _ = app.update(Message::WindowResized(wide));
+            assert_eq!(ui.focused_ids(&app), [return_focus]);
+        }
+    }
+
+    #[test]
+    fn renew_review_caption_focus_follows_all_three_placements() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let wide = Size::new(1280.0, 500.0);
+        let _ = app.update(Message::WindowResized(wide));
+        for control in ["window-close", "window-minimize", "window-maximize"] {
+            let focus = Id::new(control);
+            let mut ui = ResizeHarness::new(&app, None, focus.clone());
+            ui.set_state(&app, 0.0);
+            assert_eq!(ui.focused_ids(&app), std::slice::from_ref(&focus));
+            for size in [Size::new(1000.0, 500.0), Size::new(720.0, 370.0), wide] {
+                let _ = app.update(Message::WindowResized(size));
+                assert_eq!(
+                    ui.focused_ids(&app),
+                    std::slice::from_ref(&focus),
+                    "{control} at {size:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn renew_review_filter_sheet_keeps_field_and_footer_focus_through_optional_rows() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let _ = app.update(Message::Navigate(Route::Search));
+        let _ = app.update(Message::WindowResized(Size::new(720.0, 370.0)));
+        let _ = app.update(Message::SearchToggleFiltersPanel);
+        let mut ui = ResizeHarness::new(&app, None, app.search_input_ids.atleast.clone());
+        ui.set_state(&app, 45.0);
+        ui.assert_state(&app, 45.0);
+
+        for sorting in [Sorting::Toplist, Sorting::DateAdded] {
+            let _ = app.update(Message::SearchSelectSorting(sorting));
+            ui.assert_state(&app, 45.0);
+        }
+
+        ui.focus = app.search_filters_apply_focus_id.clone();
+        ui.set_state(&app, 45.0);
+        for error in [Some("Enter a width and height".to_owned()), None] {
+            app.search_filters_draft.as_mut().unwrap().error = error;
+            ui.assert_state(&app, 45.0);
+        }
+    }
+
+    #[test]
+    fn renew_review_gallery_surface_transition_matrix_keeps_scroll_and_focus() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        prepare_resize_search(&mut app);
+        app.window_id = Some(iced::window::Id::unique());
+        let kind = GalleryKind::Search;
+        let mut ui = ResizeHarness::new(
+            &app,
+            Some(app.gallery_scrollable_id(kind).clone()),
+            app.gallery_focus_id(kind).clone(),
+        );
+        ui.set_state(&app, 200.0);
+        type Transition = fn(&mut WalloraApp);
+        let cases: &[(&str, Transition)] = &[
+            ("toast shown", |app| {
+                app.toast = Some((HudLevel::Info, "Saved".into()))
+            }),
+            ("session notice over toast", |app| {
+                app.session
+                    .set_notice(Some(SessionNotice::warning("Network notice")))
+            }),
+            ("session notice dismissed", |app| {
+                let _ = app.update(Message::DismissNotice);
+            }),
+            ("toast dismissed", |app| {
+                let _ = app.update(Message::DismissToast);
+            }),
+            ("offline", |app| {
+                app.set_connectivity(CacheConnectivity::Offline)
+            }),
+            ("warm refresh loading", |app| {
+                let _ = app.update(Message::GalleryRefresh(GalleryKind::Search));
+            }),
+            ("warm refresh rate limited", |app| {
+                let _ = deliver_page(
+                    app,
+                    GalleryKind::Search,
+                    1,
+                    Err(ProviderError::RateLimited { retry_after: None }),
+                );
+            }),
+            ("window maximized", |app| {
+                let _ = app.update(Message::WindowMaximizedChanged {
+                    id: app.window_id.unwrap(),
+                    maximized: true,
+                });
+            }),
+            ("window restored", |app| {
+                let _ = app.update(Message::WindowMaximizedChanged {
+                    id: app.window_id.unwrap(),
+                    maximized: false,
+                });
+            }),
+            ("sidebar collapsed", |app| {
+                let _ = app.update(Message::ToggleSidebar);
+            }),
+            ("sidebar reopened", |app| {
+                let _ = app.update(Message::ToggleSidebar);
+            }),
+            ("expanded viewport", |app| {
+                let _ = app.update(Message::WindowResized(Size::new(1440.0, 500.0)));
+            }),
+            ("inspector docked", |app| {
+                let _ = app.update(Message::ToggleInspector);
+            }),
+            ("scale increase undocks inspector", |app| {
+                let _ = app.update(Message::SetUiScalePercent(125));
+            }),
+            ("scale reset redocks inspector", |app| {
+                let _ = app.update(Message::SetUiScalePercent(100));
+            }),
+            ("compact viewport", |app| {
+                let _ = app.update(Message::WindowResized(Size::new(720.0, 370.0)));
+            }),
+        ];
+        for (label, transition) in cases {
+            transition(&mut app);
+            ui.assert_state(&app, 200.0);
+            assert_eq!(
+                ui.focused_ids(&app),
+                std::slice::from_ref(&ui.focus),
+                "{label}"
+            );
+        }
+        app.set_connectivity(CacheConnectivity::Online);
+        ui.assert_state(&app, 200.0);
+    }
+
+    #[test]
+    fn renew_review_maximize_keeps_gallery_state_at_fixed_size() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        prepare_resize_search(&mut app);
+        app.window_id = Some(iced::window::Id::unique());
+        let mut ui = ResizeHarness::new(
+            &app,
+            Some(app.search.scrollable_id.clone()),
+            app.search.focus_id.clone(),
+        );
+        ui.set_state(&app, 400.0);
+        ui.assert_state(&app, 400.0);
+        for maximized in [true, false] {
+            let _ = app.update(Message::WindowMaximizedChanged {
+                id: app.window_id.unwrap(),
+                maximized,
+            });
+            ui.assert_state(&app, 400.0);
+        }
+    }
+
+    #[test]
+    fn renew_review_breakpoint_keeps_gallery_state() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        prepare_resize_search(&mut app);
+        let mut ui = ResizeHarness::new(
+            &app,
+            Some(app.search.scrollable_id.clone()),
+            app.search.focus_id.clone(),
+        );
+        ui.set_state(&app, 400.0);
+        ui.assert_state(&app, 400.0);
+        for size in [
+            Size::new(1000.0, 550.0),
+            Size::new(720.0, 370.0),
+            Size::new(1280.0, 550.0),
+        ] {
+            let _ = app.update(Message::WindowResized(size));
+            ui.assert_state(&app, 400.0);
+        }
+    }
+
+    #[test]
+    fn renew_review_caption_waits_for_native_maximized_state() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let id = iced::window::Id::unique();
+        let _ = app.update(Message::WindowOpened(id));
+        assert!(app.update(Message::WindowToggleMaximizeRequested).units() > 0);
+        assert!(
+            !app.window_maximized,
+            "a request is not a native state change"
+        );
+        let size = Size::new(app.layout.window_width, app.layout.window_height);
+        assert!(
+            app.update(Message::WindowResized(size)).units() > 0,
+            "same-size native events must still query window state"
+        );
+        let _ = app.update(Message::WindowMaximizedChanged {
+            id,
+            maximized: true,
+        });
+        assert!(app.window_maximized);
+        assert_eq!(
+            app.update(Message::WindowDragResize(iced::window::Direction::North))
+                .units(),
+            0
+        );
+        let _ = app.update(Message::WindowMaximizedChanged {
+            id: iced::window::Id::unique(),
+            maximized: false,
+        });
+        assert!(app.window_maximized);
+        assert!(app.update(Message::WindowToggleMaximizeRequested).units() > 0);
+        assert!(app.window_maximized);
+        let _ = app.update(Message::WindowMaximizedChanged {
+            id,
+            maximized: false,
+        });
+        assert!(!app.window_maximized);
+        assert!(
+            app.update(Message::WindowDragResize(iced::window::Direction::North))
+                .units()
+                > 0
+        );
+    }
+
+    #[test]
+    fn renew_review_breakpoints_keep_other_route_scroll_and_focus() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let wide = Size::new(1280.0, 550.0);
+        let compact = Size::new(720.0, 370.0);
+        let ids: Vec<_> = (0..60).map(|i| format!("w{i}")).collect();
+        let refs: Vec<_> = ids.iter().map(String::as_str).collect();
+        let page = || Ok(sample_page(&refs, 1, 1, None));
+
+        for kind in [
+            GalleryKind::Home,
+            GalleryKind::Collections,
+            GalleryKind::Tag,
+            GalleryKind::Uploader,
+        ] {
+            let _ = app.update(Message::WindowResized(wide));
+            let _ = match kind {
+                GalleryKind::Home => {
+                    let _ = app.ensure_route_loaded(Route::Home);
+                    deliver_page(&mut app, kind, 1, page())
+                }
+                GalleryKind::Collections => {
+                    let _ = app.update(Message::Navigate(Route::Collections));
+                    let _ = app.update(Message::CollectionsUsernameChanged("curator".into()));
+                    let _ = app.update(Message::CollectionsLoadUser);
+                    let _ = deliver_collection_list(
+                        &mut app,
+                        "curator",
+                        Ok(vec![CollectionSummary {
+                            id: 77,
+                            label: "Nature".into(),
+                            views: 5,
+                            public: true,
+                            count: 60,
+                        }]),
+                    );
+                    let _ = app.update(Message::CollectionsSelectUserCollection(77));
+                    deliver_collection_items(&mut app, 1, page())
+                }
+                GalleryKind::Tag => {
+                    let _ = app.open_tag_route(42, Some("mountains".into()));
+                    deliver_tag_page(&mut app, 1, page())
+                }
+                GalleryKind::Uploader => {
+                    let _ = app.open_uploader_route("alice");
+                    deliver_uploader_page(&mut app, 1, page())
+                }
+                GalleryKind::Search => unreachable!(),
+            };
+            let mut ui = ResizeHarness::new(
+                &app,
+                Some(app.gallery_scrollable_id(kind).clone()),
+                app.gallery_focus_id(kind).clone(),
+            );
+            ui.set_state(&app, 200.0);
+            ui.assert_state(&app, 200.0);
+            for size in [compact, wide] {
+                let _ = app.update(Message::WindowResized(size));
+                ui.assert_state(&app, 200.0);
+            }
+        }
+
+        let _ = app.update(Message::Navigate(Route::Settings));
+        let mut ui = ResizeHarness::new(&app, None, Id::new("settings-apply-cache-cap"));
+        ui.set_state(&app, 200.0);
+        ui.assert_state(&app, 200.0);
+        for size in [compact, wide] {
+            let _ = app.update(Message::WindowResized(size));
+            ui.assert_state(&app, 200.0);
+        }
+    }
+
+    #[test]
+    fn renew_review_detail_reflow_keeps_metadata_scroll_and_focus() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let wide = Size::new(1280.0, 500.0);
+        let _ = app.update(Message::WindowResized(wide));
+        let wp = sample_detail_wallpaper("dt1", Purity::Sfw);
+        let _ = app.open_detail(wp.id.clone(), Some(wp.clone()), GalleryKind::Home);
+        let detail = app.detail.as_mut().unwrap();
+        detail.metadata = DetailMetadataState::Loaded(Box::new(wp));
+        detail.preview = DetailPreviewState::Loaded {
+            handle: sample_loaded_thumb(false).handle,
+            stale: false,
+            fallback_used: false,
+        };
+        let _ = app.update(Message::DetailToggleActualPixels);
+
+        for focus in [
+            Id::new("detail-more-like-this"),
+            app.detail_save_focus_id.clone(),
+        ] {
+            let mut ui = ResizeHarness::new(&app, Some(Id::new("detail-metadata-scroll")), focus);
+            ui.set_state(&app, 100.0);
+            let metadata_viewport = ui.viewport.replace(Id::new("detail-preview-scroll"));
+            ui.set_state(&app, 80.0);
+            ui.assert_state(&app, 80.0);
+            ui.viewport = metadata_viewport;
+            ui.assert_state(&app, 100.0);
+            for size in [Size::new(720.0, 370.0), wide] {
+                let _ = app.update(Message::WindowResized(size));
+                ui.assert_state(&app, 100.0);
+                let metadata_viewport = ui.viewport.replace(Id::new("detail-preview-scroll"));
+                ui.assert_state(&app, 80.0);
+                ui.viewport = metadata_viewport;
+            }
+        }
+    }
+
+    #[test]
+    fn renew_review_inspector_redocking_keeps_scroll_and_focus() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let wide = Size::new(1440.0, 390.0);
+        let _ = app.update(Message::WindowResized(wide));
+        let _ = app.update(Message::Navigate(Route::Search));
+        let mut page = sample_page(&["dt1"], 1, 1, None);
+        page.data[0] = sample_detail_wallpaper("dt1", Purity::Sfw);
+        let _ = deliver_page(&mut app, GalleryKind::Search, 1, Ok(page));
+        let _ = app.update(Message::ToggleInspector);
+        app.set_gallery_selected(GalleryKind::Search, Some(0));
+        let mut ui = ResizeHarness::new(
+            &app,
+            Some(Id::new("inspector-scroll")),
+            Id::new("inspector-tag-42"),
+        );
+        ui.set_state(&app, 100.0);
+        ui.assert_state(&app, 100.0);
+        let _ = app.update(Message::WindowResized(Size::new(1000.0, 390.0)));
+        assert!(!app.layout.inspector_docked);
+        let mut hidden = ResizeViewport {
+            id: ui.viewport.clone(),
+            scroll_to: None,
+            offset: None,
+        };
+        ui.operate(&app, &mut hidden);
+        assert_eq!(hidden.offset, None);
+        let _ = app.update(Message::WindowResized(wide));
+        ui.assert_state(&app, 100.0);
+    }
+
+    #[test]
+    fn renew_review_ctrl_wheel_zooms_before_gallery_consumes_scroll() {
+        use iced::advanced::layout::{self, Layout};
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+        use iced::{Event, Font, Pixels, Point, Rectangle};
+
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(<iced::Renderer as Headless>::new(
+                Font::default(),
+                Pixels(16.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let size = Size::new(1000.0, 500.0);
+        let _ = app.update(Message::WindowResized(size));
+        let _ = app.ensure_route_loaded(Route::Home);
+        let ids: Vec<_> = (0..30).map(|i| format!("w{i}")).collect();
+        let refs: Vec<_> = ids.iter().map(String::as_str).collect();
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(&refs, 1, 1, None)),
+        );
+
+        let mut ui = app.view();
+        let mut tree = Tree::new(&ui);
+        let node =
+            ui.as_widget_mut()
+                .layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        let cursor = iced::mouse::Cursor::Available(Point::new(470.0, 300.0));
+        let mut send = |event| {
+            let mut messages = Vec::new();
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            ui.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                cursor,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(size),
+            );
+            let captured = shell.is_event_captured();
+            (captured, messages)
+        };
+        let mods = |value| Event::Keyboard(iced::keyboard::Event::ModifiersChanged(value));
+        let wheel = |delta| Event::Mouse(iced::mouse::Event::WheelScrolled { delta });
+        let _ = send(mods(iced::keyboard::Modifiers::CTRL));
+        let (captured, messages) = send(wheel(iced::mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 }));
+        assert!(captured);
+        assert!(
+            matches!(messages.as_slice(), [Message::AdjustTileTargetWidth(-24)]),
+            "{messages:?}"
+        );
+        let (_, messages) = send(wheel(iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 30.0 }));
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::AdjustTileTargetWidth(24)]
+        ));
+        let _ = send(mods(iced::keyboard::Modifiers::empty()));
+        let (captured, messages) = send(wheel(iced::mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 }));
+        assert!(captured);
+        assert!(
+            matches!(messages.as_slice(), [Message::GalleryScrolled { offset_y, .. }] if *offset_y > 0.0)
+        );
+    }
+
+    #[test]
+    fn renew_review_spec_describes_implemented_tahoe_shell() {
+        let spec = include_str!("../../../docs/superpowers/specs/2026-11-26-wallora-ui-renew.md")
+            .to_ascii_lowercase();
+        for feature in [
+            "traffic lights",
+            "aurora shader",
+            "spotlight",
+            "live inspector",
+        ] {
+            assert!(spec.contains(feature), "UI Renew spec omits {feature}");
+        }
+        assert!(!spec.contains("keep the existing windows frame"));
+    }
+
+    #[test]
+    fn renew_review_live_scale_reflows_shell_and_keyboard_grid() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let _ = app.ensure_route_loaded(Route::Home);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(
+                &["a", "b", "c", "d", "e", "f", "g"],
+                1,
+                1,
+                None,
+            )),
+        );
+        let _ = app.update(Message::WindowResized(Size::new(1700.0, 720.0)));
+        let _ = app.update(Message::ToggleInspector);
+        assert!(app.layout.sidebar_visible && app.layout.inspector_docked);
+        let original_columns = app.home.metrics.columns();
+
+        let _ = app.update(Message::SetUiScalePercent(150));
+        assert!((app.layout.window_width - 1700.0 / 1.5).abs() < 0.01);
+        assert!(app.home.metrics.columns() < original_columns);
+        app.home.selected = Some(0);
+        let _ = app.apply_gallery_key(GalleryKind::Home, GridKey::Down);
+        assert_eq!(app.home.selected, Some(app.home.metrics.columns()));
+
+        let _ = app.update(Message::WindowResized(Size::new(1000.0, 460.0)));
+        assert!(!app.layout.sidebar_visible && !app.layout.inspector_docked);
+        let _ = app.update(Message::AdjustUiScalePercent(-10));
+        assert!(app.layout.sidebar_visible && !app.layout.inspector_docked);
+        let _ = app.update(Message::ResetUiScale);
+        assert!(app.layout.sidebar_visible && app.layout.inspector_docked);
+        assert!((app.layout.window_height - 690.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn renew_review_hidden_inspector_single_click_opens_detail() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let _ = app.ensure_route_loaded(Route::Home);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(&["a", "b"], 1, 1, None)),
+        );
+        let _ = app.update(Message::WindowResized(Size::new(1000.0, 600.0)));
+        let _ = app.update(Message::ToggleInspector);
+        assert!(app.ui_prefs.inspector_open && !app.layout.inspector_docked);
+        let _ = app.update(Message::GallerySelectTile {
+            kind: GalleryKind::Home,
+            index: 1,
+        });
+        assert_eq!(app.route, Route::Detail(WallpaperId::new("b")));
+        assert!(app.inspector_in_flight.is_none());
+    }
+
+    #[test]
+    fn renew_review_failed_warm_refresh_keeps_thumbnail_error_and_restarts_pending_load() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let kind = GalleryKind::Home;
+        let _ = app.ensure_route_loaded(Route::Home);
+        let _ = deliver_page(
+            &mut app,
+            kind,
+            1,
+            Ok(sample_page(&["failed", "pending", "loaded"], 1, 2, None)),
+        );
+        let _ = deliver_thumb(
+            &mut app,
+            kind,
+            "failed",
+            Err(ImagePipelineError::Provider(ProviderError::Timeout)),
+        );
+        let _ = deliver_thumb(&mut app, kind, "loaded", Ok(sample_loaded_thumb(false)));
+        let pending = WallpaperId::new("pending");
+        let old_generation = app.home.controller.generation();
+        assert!(matches!(
+            app.home.thumbnails.get(&pending),
+            Some(ThumbnailEntry::InFlight { .. })
+        ));
+
+        let _ = app.update(Message::GalleryRefresh(kind));
+        let _ = deliver_page(&mut app, kind, 1, Err(ProviderError::Timeout));
+
+        assert_eq!(app.home.controller.items().len(), 3);
+        assert!(matches!(
+            app.home.thumbnail_state(&WallpaperId::new("failed")),
+            ThumbnailViewState::Failed { .. }
+        ));
+        assert!(matches!(
+            app.home.thumbnail_state(&WallpaperId::new("loaded")),
+            ThumbnailViewState::Loaded { .. }
+        ));
+        assert!(matches!(
+            app.home.thumbnails.get(&pending),
+            Some(ThumbnailEntry::InFlight { generation, .. })
+                if *generation == app.home.controller.generation() && *generation != old_generation
+        ));
+    }
+
+    #[test]
+    fn live_inspector_select_vs_double_click_quick_look_and_idle_animation_budget() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        assert!(app.ensure_route_loaded(Route::Home).units() > 0);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(&["a1", "a2", "a3"], 1, 1, None)),
+        );
+
+        // Idle state must not drive window::frames animations.
+        assert!(!app.hover_anim.is_animating(app.hover_anim_now));
+        let start = app.hover_anim_now;
+        let _ = app.update(Message::GalleryHoverEnter {
+            kind: GalleryKind::Home,
+            index: 1,
+        });
+        assert!(app.hover_anim.is_animating(app.hover_anim_now));
+        let _ = app.update(Message::AnimationTick(start + Duration::from_millis(500)));
+        assert!(!app.hover_anim.is_animating(app.hover_anim_now));
+        let _ = app.update(Message::GalleryHoverExit {
+            kind: GalleryKind::Home,
+            index: 1,
+        });
+
+        // Turning on Inspector keeps single-click inside gallery and fetches full metadata for Inspector.
+        let _ = app.update(Message::ToggleInspector);
+        assert!(app.ui_prefs.inspector_open);
+
+        let select_task = app.update(Message::GallerySelectTile {
+            kind: GalleryKind::Home,
+            index: 1,
+        });
+        assert!(select_task.units() > 0);
+        assert_eq!(app.route, Route::Home);
+        assert_eq!(app.home.selected, Some(1));
+        let (insp_id, op_id, scope) = match &app.inspector_in_flight {
+            Some((id, op)) => (id.clone(), op.id, op.scope.clone()),
+            None => panic!("expected inspector metadata fetch in flight"),
+        };
+        assert_eq!(insp_id, WallpaperId::new("a2"));
+        let full_a2 = sample_detail_wallpaper("a2", Purity::Sfw);
+        let _ = app.update(Message::InspectorMetadataLoaded {
+            op_id,
+            scope,
+            id: insp_id,
+            result: Box::new(Ok(full_a2)),
+        });
+        assert!(app.inspector_cache.contains_key(&WallpaperId::new("a2")));
+
+        // Double-click (GalleryOpenTile) enters Quick Look / Detail theater.
+        let _ = app.update(Message::GalleryOpenTile {
+            kind: GalleryKind::Home,
+            index: 2,
+        });
+        assert_eq!(app.route, Route::Detail(WallpaperId::new("a3")));
+
+        // Prev / Next step cleanly across gallery neighbors & toggle 1:1 actual pixels.
+        let _ = app.update(Message::DetailStepPrev);
+        assert_eq!(app.route, Route::Detail(WallpaperId::new("a2")));
+        assert_eq!(app.home.selected, Some(1));
+        let _ = app.update(Message::DetailStepNext);
+        assert_eq!(app.route, Route::Detail(WallpaperId::new("a3")));
+        let _ = app.update(Message::DetailToggleActualPixels);
+        assert!(app.detail_actual_pixels);
+
+        // Space (Quick Look) toggles back out to Home, then back into Detail for selected tile.
+        let _ = app.update(Message::GalleryOpenQuickLook);
+        assert_eq!(app.route, Route::Home);
+        let _ = app.update(Message::GalleryOpenQuickLook);
+        assert_eq!(app.route, Route::Detail(WallpaperId::new("a3")));
+    }
+
+    #[test]
+    fn detail_color_search_spotlight_shortcuts_and_ui_preferences_persist() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+
+        // Color Studio click routes directly to Search filtered by normalized hex color.
+        assert!(
+            app.update(Message::DetailSearchColor("#FF7A1A".into()))
+                .units()
+                > 0
+        );
+        assert_eq!(app.route, Route::Search);
+        assert_eq!(app.search_colors_input, "#ff7a1a");
+        assert_eq!(
+            app.search.controller.filters().colors.as_deref(),
+            Some("ff7a1a")
+        );
+
+        // Filter modal presets & active filter chip removal.
+        let _ = app.update(Message::SearchToggleFiltersPanel);
+        let _ = app.update(Message::SearchPresetResolution("3840x2160".into()));
+        let _ = app.update(Message::SearchPresetRatio("21x9".into()));
+        let _ = app.update(Message::SearchPresetColor("cc3333".into()));
+        assert!(app.update(Message::SearchSubmit).units() > 0);
+        assert_eq!(app.search_colors_input, "#cc3333");
+        assert_eq!(app.search.controller.filters().resolutions.len(), 1);
+        assert_eq!(app.search.controller.filters().ratios.len(), 1);
+        let _ = app.update(Message::SearchRemoveResolution("3840x2160".into()));
+        let _ = app.update(Message::SearchRemoveRatio("21x9".into()));
+        let _ = app.update(Message::SearchRemoveColor);
+        assert!(app.search_colors_input.is_empty());
+        assert!(app.search.controller.filters().colors.is_none());
+
+        // Spotlight Ctrl+K & Shortcut Help ? overlays + query handoff.
+        let _ = app.update(Message::OpenShortcutHelp);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::ShortcutHelp));
+        let _ = app.update(Message::EscapePressed { captured: false });
+        assert_eq!(app.active_overlay, None);
+
+        let _ = app.update(Message::OpenSpotlight);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::Spotlight));
+        let _ = app.update(Message::SpotlightQueryChanged("cyberpunk".into()));
+        let _ = app.update(Message::SpotlightInsertToken("type:png"));
+        assert_eq!(app.spotlight_query, "cyberpunk type:png");
+        let _ = app.update(Message::SpotlightSubmit);
+        assert_eq!(app.active_overlay, None);
+        assert_eq!(app.route, Route::Search);
+        assert_eq!(app.search_query_input, "cyberpunk type:png");
+
+        // UI preferences persist cleanly across restart.
+        let _ = app.update(Message::SetUiScalePercent(125));
+        let _ = app.update(Message::SetTileTargetWidth(420));
+        let _ = app.update(Message::SetBackdropMode(BackdropMode::Mica));
+        let _ = app.update(Message::ToggleReduceMotion(true));
+        let _ = app.update(Message::ToggleAlwaysShowMeta(true));
+        let _ = app.update(Message::ToggleTileFitMode);
+        assert_eq!(app.scale_factor(), 1.25);
+        assert_eq!(app.home.metrics.tile_target_width, 420.0);
+
+        drop(app);
+        let reloaded = test_app(&paths);
+        assert_eq!(reloaded.ui_prefs.ui_scale_percent, 125);
+        assert_eq!(reloaded.ui_prefs.tile_target_width_px, 420);
+        assert_eq!(reloaded.ui_prefs.backdrop_mode, BackdropMode::Mica);
+        assert_eq!(reloaded.ui_prefs.reduce_motion, Some(true));
+        assert!(reloaded.ui_prefs.always_show_tile_meta);
+        assert!(!reloaded.ui_prefs.tile_fit_cover);
     }
 }

@@ -332,6 +332,7 @@ pub struct CollectionsController {
     last_page: Option<u32>,
     total: Option<u64>,
     items_status: DiscoveryStatus,
+    pending_warm_replace: bool,
 }
 
 impl CollectionsController {
@@ -366,6 +367,7 @@ impl CollectionsController {
             last_page: None,
             total: None,
             items_status: DiscoveryStatus::Idle,
+            pending_warm_replace: false,
         }
     }
 
@@ -390,6 +392,7 @@ impl CollectionsController {
         self.items_in_flight = None;
         self.last_page = None;
         self.total = None;
+        self.pending_warm_replace = false;
         self.items_status = DiscoveryStatus::Idle;
     }
 
@@ -844,11 +847,28 @@ impl CollectionsController {
             .then(|| self.reload_items())
     }
 
+    /// Reloads page 1 of the currently selected collection while preserving warm items on failure.
+    pub fn refresh_items_keeping_warm(&mut self) -> Option<CollectionItemsRequest> {
+        if self.items.is_empty() {
+            return self.refresh_items();
+        }
+        let selected = self.selected_collection.as_ref()?;
+        self.items_generation = self.items_generation.saturating_add(1);
+        self.seen.clear();
+        self.fetched_pages.clear();
+        self.last_page = None;
+        self.pending_warm_replace = true;
+        self.items_status = DiscoveryStatus::Ready;
+        self.items_in_flight = Some(1);
+        Some(self.items_request(selected, 1))
+    }
+
     /// Requests `page` unless it is page 0, already fetched, in flight, past `last_page`, or no
     /// collection is selected.
     pub fn request_page(&mut self, page: u32) -> Option<CollectionItemsRequest> {
         let selected = self.selected_collection.as_ref()?;
         if page == 0
+            || (page != 1 && self.pending_warm_replace)
             || self.fetched_pages.contains(&page)
             || self.items_in_flight.is_some()
             || self.last_page.is_some_and(|last| page > last)
@@ -949,6 +969,7 @@ impl CollectionsController {
         self.fetched_pages.clear();
         self.last_page = None;
         self.total = None;
+        self.pending_warm_replace = false;
         self.items_status = DiscoveryStatus::Loading;
         self.items_in_flight = Some(1);
         let selected = self
@@ -959,6 +980,10 @@ impl CollectionsController {
     }
 
     fn apply_page(&mut self, page: u32, data: SearchPage) -> ApplyOutcome {
+        if self.pending_warm_replace {
+            self.items.clear();
+            self.pending_warm_replace = false;
+        }
         self.fetched_pages.insert(page);
         self.last_page = Some(data.meta.last_page);
         self.total = Some(data.meta.total);

@@ -7,7 +7,7 @@ use thiserror::Error;
 use crate::domain::{
     AccountId, AccountRecord, BrowseDefaults, CacheCapError, CollectionSummary, CredentialStore,
     IdentityCheckOutcome, LocalPreferences, ProxyConfig, ProxyError, SecretString, SessionKind,
-    SessionScope, UserSettings, UsernameVerification, validate_cache_cap_preference,
+    SessionScope, UiPreferences, UserSettings, UsernameVerification, validate_cache_cap_preference,
     validate_username,
 };
 use crate::provider::{Provider, ProviderError, WallhavenClient};
@@ -1037,6 +1037,21 @@ impl SessionManager {
         self.local_preferences = updated_prefs;
         self.notice = Some(SessionNotice::info("Updated local proxy preference."));
         Ok(applied)
+    }
+
+    /// Sanitizes and persists local UI/accessibility preferences without generating a shell notice.
+    pub fn update_ui_preferences(
+        &mut self,
+        ui: UiPreferences,
+    ) -> Result<UiPreferences, StorageError> {
+        let sanitized = ui.sanitized();
+        let updated_prefs = LocalPreferences {
+            ui: sanitized.clone(),
+            ..self.local_preferences.clone()
+        };
+        self.storage.save_local_preferences(&updated_prefs)?;
+        self.local_preferences = updated_prefs;
+        Ok(sanitized)
     }
 }
 

@@ -2,7 +2,7 @@ use rusqlite::Connection;
 
 use crate::storage::db::StorageError;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (
@@ -37,6 +37,8 @@ WHERE account_id IN (SELECT account_id FROM accounts WHERE is_active = 0);
 
 // Nullable so existing v1/v2 rows keep their proxy preference and fall back to the default cap.
 const MIGRATION_V3: &str = "ALTER TABLE local_preferences ADD COLUMN cache_cap_bytes INTEGER;";
+// Nullable JSON blob so existing v3 rows keep proxy & cache preferences and fall back to UI defaults.
+const MIGRATION_V4: &str = "ALTER TABLE local_preferences ADD COLUMN ui_preferences_json TEXT;";
 
 pub fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
     let version: u32 = conn
@@ -63,6 +65,10 @@ pub fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
         }
         if version < 3 {
             tx.execute_batch(MIGRATION_V3)
+                .map_err(|err| StorageError::Migrate(err.to_string()))?;
+        }
+        if version < 4 {
+            tx.execute_batch(MIGRATION_V4)
                 .map_err(|err| StorageError::Migrate(err.to_string()))?;
         }
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
@@ -196,6 +202,31 @@ mod tests {
                 [],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn v3_to_v4_preserves_local_preferences_and_defaults_ui_preferences() {
+        let mut conn = build_v2_database();
+        conn.execute_batch(
+            "ALTER TABLE local_preferences ADD COLUMN cache_cap_bytes INTEGER;
+             INSERT INTO local_preferences (id, proxy_mode, proxy_url, cache_cap_bytes)
+                 VALUES (1, 'direct', NULL, 4000000000);
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(user_version(&conn), CURRENT_SCHEMA_VERSION);
+        let (mode, cap, ui_json): (String, Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT proxy_mode, cache_cap_bytes, ui_preferences_json FROM local_preferences WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(mode, "direct");
+        assert_eq!(cap, Some(4_000_000_000));
+        assert_eq!(ui_json, None);
     }
 
     #[test]

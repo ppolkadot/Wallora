@@ -6,13 +6,44 @@ Wallora itself is MIT-licensed ([LICENSE](LICENSE)). This file lists what it bui
 cargo deny --locked list --layout crate --format json
 ```
 
-Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table uses the Windows target in `deny.toml` and includes build-time crates and dependencies of the unshipped `spikes/iced-gallery` crate, so it covers more than the installer ships. Where a crate offers several licences (`A OR B`), you may use it under any one of them. `cargo deny check` enforces the allow-list in `deny.toml` in CI.
+Generated from `Cargo.lock` via `cargo metadata --locked --filter-platform x86_64-pc-windows-msvc` and updated on 2026-11-30. The table uses the Windows target in `deny.toml` and includes build-time crates and dependencies of the unshipped `spikes/iced-gallery` crate, so it covers more than the installer ships. Where a crate offers several licences (`A OR B`), you may use it under any one of them. `cargo deny check` enforces the allow-list in `deny.toml` in CI.
 
 ## Font
 
 | Component | Licence | Obligations when bundling |
 | --- | --- | --- |
 | Salted Flutters Polaris (ppoolar) | Salted Flutters Polaris Font License v1.0 (custom, permissive; **not MIT**) | Ship an unmodified copy as `LICENSE.txt` alongside the font files. Keep the metadata line `Salted Flutters Polaris - Created by ppoolar` in every style. Do not sell the font on its own. See `docs/decisions.md` §6. Not yet bundled in the app. |
+
+## Feather icons
+
+[Feather](https://github.com/feathericons/feather) supplies the geometry for `settings`,
+`shuffle`, `chevron-left`, `chevron-right`, and `x` in `icons.rs`. The
+`copy`, `zoom-in`, and `zoom-out` variants also use geometry shared with Feather.
+Wallora normalizes the stroke weight and supplies its own colors.
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2013-2023 Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Build tooling (not shipped inside the application)
 
@@ -21,37 +52,41 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 
 ## Rust crates
 
-369 registry crates.
+435 registry crates.
 
 | Licence expression | Crates |
 | --- | ---: |
-| MIT OR Apache-2.0 | 193 |
-| MIT | 74 |
-| Apache-2.0 OR MIT | 23 |
+| MIT OR Apache-2.0 | 209 |
+| MIT | 82 |
+| Apache-2.0 OR MIT | 29 |
+| MIT/Apache-2.0 | 23 |
 | Unicode-3.0 | 18 |
-| Apache-2.0 | 8 |
+| Apache-2.0 | 11 |
+| MIT OR Apache-2.0 OR Zlib | 10 |
 | BSD-3-Clause | 7 |
-| MIT OR Apache-2.0 OR Zlib | 7 |
 | BSD-2-Clause | 6 |
-| Unlicense OR MIT | 4 |
-| Zlib OR Apache-2.0 OR MIT | 3 |
-| Zlib | 3 |
+| Unlicense OR MIT | 6 |
+| Zlib | 4 |
 | ISC | 3 |
-| BSL-1.0 | 2 |
+| Zlib OR Apache-2.0 OR MIT | 3 |
+| (MIT OR Apache-2.0) AND Unicode-3.0 | 2 |
 | Apache-2.0 OR ISC OR MIT | 2 |
-| MIT OR Zlib OR Apache-2.0 | 2 |
-| BSD-3-Clause OR Apache-2.0 | 2 |
 | BSD-2-Clause OR Apache-2.0 OR MIT | 2 |
+| BSD-3-Clause OR Apache-2.0 | 2 |
+| BSL-1.0 | 2 |
+| MIT OR Zlib OR Apache-2.0 | 2 |
+| (Apache-2.0 OR MIT) AND BSD-3-Clause | 1 |
 | 0BSD OR MIT OR Apache-2.0 | 1 |
-| Apache-2.0 OR MIT OR BSD-3-Clause | 1 |
-| CC0-1.0 | 1 |
-| CC0-1.0 OR Apache-2.0 | 1 |
-| MPL-2.0 | 1 |
-| Apache-2.0 OR ISC | 1 |
+| Apache-2.0 / MIT | 1 |
+| Apache-2.0 AND ISC | 1 |
+| Apache-2.0 AND MIT | 1 |
 | Apache-2.0 OR BSL-1.0 | 1 |
 | Apache-2.0 OR GPL-2.0-only | 1 |
-| MIT OR Apache-2.0 OR Unicode-3.0 | 1 |
+| Apache-2.0/MIT | 1 |
+| CC0-1.0 | 1 |
+| CC0-1.0 OR Apache-2.0 | 1 |
 | CDLA-Permissive-2.0 | 1 |
+| MPL-2.0 | 1 |
 
 | Crate | Version | Licence |
 | --- | --- | --- |
@@ -65,6 +100,7 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | arrayvec | 0.7.8 | MIT OR Apache-2.0 |
 | as-slice | 0.2.1 | MIT OR Apache-2.0 |
 | ash | 0.38.0+1.3.281 | MIT OR Apache-2.0 |
+| assert-json-diff | 2.0.2 | MIT |
 | async-compression | 0.4.52 | MIT OR Apache-2.0 |
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT |
@@ -73,12 +109,18 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | avif-serialize | 0.8.9 | BSD-3-Clause |
 | base64 | 0.22.1 | MIT OR Apache-2.0 |
 | base64 | 0.23.1 | MIT OR Apache-2.0 |
+| bit-set | 0.11.1 | Apache-2.0 OR MIT |
 | bit-set | 0.8.0 | Apache-2.0 OR MIT |
+| bit-vec | 0.10.2 | Apache-2.0 OR MIT |
 | bit-vec | 0.8.0 | Apache-2.0 OR MIT |
 | bit_field | 0.10.4 | MIT OR Apache-2.0 |
+| bitflags | 1.3.2 | MIT/Apache-2.0 |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 |
-| bitstream-io | 4.10.0 | MIT OR Apache-2.0 |
+| bitstream-io | 4.10.0 | MIT/Apache-2.0 |
+| borsh | 1.8.1 | MIT OR Apache-2.0 |
+| borsh-derive | 1.8.1 | Apache-2.0 |
 | built | 0.8.1 | MIT |
+| bumpalo | 3.20.4 | MIT OR Apache-2.0 |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT |
 | bytemuck_derive | 1.12.1 | Zlib OR Apache-2.0 OR MIT |
 | byteorder | 1.5.0 | Unlicense OR MIT |
@@ -87,14 +129,17 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | cc | 1.11.2 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
 | cfg_aliases | 0.2.2 | MIT |
+| chacha20 | 0.10.2 | MIT OR Apache-2.0 |
 | clipboard-win | 5.4.3 | BSL-1.0 |
 | codespan-reporting | 0.12.0 | Apache-2.0 |
 | color_quant | 1.1.0 | MIT |
 | compression-codecs | 0.4.47 | MIT OR Apache-2.0 |
 | compression-core | 0.4.34 | MIT OR Apache-2.0 |
-| core_detect | 1.0.0 | MIT OR Apache-2.0 |
+| console | 0.16.6 | MIT |
+| core_detect | 1.0.0 | MIT/Apache-2.0 |
 | core_maths | 0.1.1 | MIT |
 | cosmic-text | 0.15.0 | MIT OR Apache-2.0 |
+| cpufeatures | 0.3.1 | MIT OR Apache-2.0 |
 | crc32fast | 1.5.5 | MIT OR Apache-2.0 |
 | crossbeam-channel | 0.5.17 | MIT OR Apache-2.0 |
 | crossbeam-deque | 0.8.8 | MIT OR Apache-2.0 |
@@ -102,28 +147,35 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 |
 | cryoglyph | 0.1.0 | MIT OR Apache-2.0 OR Zlib |
 | cursor-icon | 1.2.0 | MIT OR Apache-2.0 OR Zlib |
+| data-url | 0.3.2 | MIT OR Apache-2.0 |
+| deadpool | 0.12.3 | MIT OR Apache-2.0 |
+| deadpool-runtime | 0.1.4 | MIT OR Apache-2.0 |
 | deranged | 0.5.9 | MIT OR Apache-2.0 |
 | directories | 6.0.0 | MIT OR Apache-2.0 |
 | dirs-sys | 0.5.0 | MIT OR Apache-2.0 |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 |
 | document-features | 0.2.12 | MIT OR Apache-2.0 |
-| dpi | 0.1.2 | Apache-2.0 OR MIT |
+| dotenvy | 0.15.7 | MIT |
+| dpi | 0.1.2 | Apache-2.0 AND MIT |
 | either | 1.19.0 | MIT OR Apache-2.0 |
-| encoding_rs | 0.8.44 | Apache-2.0 OR MIT OR BSD-3-Clause |
+| encode_unicode | 1.0.0 | Apache-2.0 OR MIT |
+| encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
 | equator | 0.4.2 | MIT |
 | equator-macro | 0.4.2 | MIT |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT |
 | error-code | 3.4.0 | BSL-1.0 |
-| etagere | 0.2.15 | MIT OR Apache-2.0 |
+| etagere | 0.2.15 | MIT/Apache-2.0 |
 | euclid | 0.22.14 | MIT OR Apache-2.0 |
 | exr | 1.74.3 | BSD-3-Clause |
-| fallible-iterator | 0.3.0 | MIT OR Apache-2.0 |
-| fallible-streaming-iterator | 0.1.9 | MIT OR Apache-2.0 |
+| fallible-iterator | 0.3.0 | MIT/Apache-2.0 |
+| fallible-streaming-iterator | 0.1.9 | MIT/Apache-2.0 |
+| fastrand | 2.5.0 | Apache-2.0 OR MIT |
 | fax | 0.2.7 | MIT |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 |
 | find-msvc-tools | 0.1.15 | MIT OR Apache-2.0 |
 | flate2 | 1.1.11 | MIT OR Apache-2.0 |
-| fnv | 1.0.7 | Apache-2.0 OR MIT |
+| float-cmp | 0.9.0 | MIT |
+| fnv | 1.0.7 | Apache-2.0 / MIT |
 | foldhash | 0.1.5 | Zlib |
 | foldhash | 0.2.0 | Zlib |
 | font-types | 0.10.1 | MIT OR Apache-2.0 |
@@ -141,6 +193,7 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | futures-util | 0.3.34 | MIT OR Apache-2.0 |
 | getrandom | 0.2.17 | MIT OR Apache-2.0 |
 | getrandom | 0.4.3 | MIT OR Apache-2.0 |
+| gif | 0.13.3 | MIT OR Apache-2.0 |
 | gif | 0.14.2 | MIT OR Apache-2.0 |
 | gl_generator | 0.14.0 | Apache-2.0 |
 | glam | 0.25.0 | MIT OR Apache-2.0 |
@@ -151,7 +204,7 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | gpu-allocator | 0.27.0 | MIT OR Apache-2.0 |
 | gpu-descriptor | 0.3.2 | MIT OR Apache-2.0 |
 | gpu-descriptor-types | 0.2.0 | MIT OR Apache-2.0 |
-| guillotiere | 0.6.2 | MIT OR Apache-2.0 |
+| guillotiere | 0.6.2 | MIT/Apache-2.0 |
 | h2 | 0.4.20 | MIT |
 | half | 2.7.1 | MIT OR Apache-2.0 |
 | harfrust | 0.3.2 | MIT |
@@ -191,16 +244,20 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | idna_adapter | 1.2.2 | Apache-2.0 OR MIT |
 | image | 0.25.10 | MIT OR Apache-2.0 |
 | image-webp | 0.2.4 | MIT OR Apache-2.0 |
+| imagesize | 0.13.0 | MIT |
 | imgref | 1.12.3 | CC0-1.0 OR Apache-2.0 |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT |
+| insta | 1.49.0 | Apache-2.0 |
 | ipnet | 2.12.2 | MIT OR Apache-2.0 |
 | itertools | 0.14.0 | MIT OR Apache-2.0 |
 | itoa | 1.0.19 | MIT OR Apache-2.0 |
+| jobserver | 0.1.35 | MIT OR Apache-2.0 |
 | kamadak-exif | 0.6.2 | BSD-2-Clause |
 | keyring | 3.6.3 | MIT OR Apache-2.0 |
-| khronos-egl | 6.0.0 | MIT OR Apache-2.0 |
+| khronos-egl | 6.0.0 | MIT/Apache-2.0 |
 | khronos_api | 3.1.0 | Apache-2.0 |
 | kurbo | 0.10.4 | MIT OR Apache-2.0 |
+| kurbo | 0.11.3 | Apache-2.0 OR MIT |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 |
 | lebe | 0.5.3 | BSD-3-Clause |
 | libc | 0.2.191 | MIT OR Apache-2.0 |
@@ -215,6 +272,7 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | log | 0.4.35 | MIT OR Apache-2.0 |
 | loop9 | 0.1.5 | MIT |
 | lru | 0.16.4 | MIT |
+| lru-slab | 0.1.3 | MIT OR Apache-2.0 OR Zlib |
 | matchers | 0.2.0 | MIT |
 | maybe-rayon | 0.1.1 | MIT |
 | memchr | 2.8.3 | Unlicense OR MIT |
@@ -240,6 +298,7 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | num-integer | 0.1.47 | MIT OR Apache-2.0 |
 | num-rational | 0.4.2 | MIT OR Apache-2.0 |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 |
+| num_cpus | 1.17.0 | MIT OR Apache-2.0 |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
 | option-ext | 0.2.0 | MPL-2.0 |
 | ordered-float | 5.5.1 | MIT |
@@ -248,22 +307,33 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | paste | 1.0.15 | MIT OR Apache-2.0 |
 | pastey | 0.1.1 | MIT OR Apache-2.0 |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 |
+| pico-args | 0.5.0 | MIT |
 | pin-project-lite | 0.2.17 | Apache-2.0 OR MIT |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 |
+| png | 0.17.16 | MIT OR Apache-2.0 |
 | png | 0.18.1 | MIT OR Apache-2.0 |
 | potential_utf | 0.1.6 | Unicode-3.0 |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 |
 | presser | 0.3.1 | MIT OR Apache-2.0 |
+| proc-macro-crate | 3.5.0 | MIT OR Apache-2.0 |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | profiling | 1.0.18 | MIT OR Apache-2.0 |
 | profiling-procmacros | 1.0.18 | MIT OR Apache-2.0 |
+| proptest | 1.12.0 | MIT OR Apache-2.0 |
 | pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 |
-| qoi | 0.4.1 | MIT OR Apache-2.0 |
-| quick-error | 2.0.1 | MIT OR Apache-2.0 |
+| qoi | 0.4.1 | MIT/Apache-2.0 |
+| quick-error | 1.2.3 | MIT/Apache-2.0 |
+| quick-error | 2.0.1 | MIT/Apache-2.0 |
+| quinn | 0.11.12 | MIT OR Apache-2.0 |
+| quinn-proto | 0.11.19 | MIT OR Apache-2.0 |
+| quinn-udp | 0.5.16 | MIT OR Apache-2.0 |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
+| rand | 0.10.4 | MIT OR Apache-2.0 |
 | rand_core | 0.10.1 | MIT OR Apache-2.0 |
+| rand_pcg | 0.10.2 | MIT OR Apache-2.0 |
+| rand_xorshift | 0.5.0 | MIT OR Apache-2.0 |
 | range-alloc | 0.1.5 | MIT OR Apache-2.0 |
-| rangemap | 1.8.0 | MIT OR Apache-2.0 |
+| rangemap | 1.8.0 | MIT/Apache-2.0 |
 | rav1e | 0.8.1 | BSD-2-Clause |
 | ravif | 0.13.0 | BSD-3-Clause |
 | raw-window-handle | 0.6.2 | MIT OR Apache-2.0 OR Zlib |
@@ -271,20 +341,25 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | rayon-core | 1.13.0 | MIT OR Apache-2.0 |
 | read-fonts | 0.35.0 | MIT OR Apache-2.0 |
 | read-fonts | 0.41.0 | MIT OR Apache-2.0 |
+| regex | 1.13.2 | MIT OR Apache-2.0 |
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 |
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 |
 | renderdoc-sys | 1.1.0 | MIT OR Apache-2.0 |
 | reqwest | 0.12.28 | MIT OR Apache-2.0 |
+| resvg | 0.45.1 | Apache-2.0 OR MIT |
 | rfd | 0.18.0 | MIT |
 | rgb | 0.8.53 | MIT |
-| ring | 0.17.14 | Apache-2.0 OR ISC |
+| ring | 0.17.14 | Apache-2.0 AND ISC |
+| roxmltree | 0.20.0 | MIT OR Apache-2.0 |
 | rusqlite | 0.43.0 | MIT |
-| rustc-hash | 1.1.0 | Apache-2.0 OR MIT |
+| rustc-hash | 1.1.0 | Apache-2.0/MIT |
 | rustc-hash | 2.1.3 | Apache-2.0 OR MIT |
 | rustls | 0.23.46 | Apache-2.0 OR ISC OR MIT |
 | rustls-pki-types | 1.16.0 | MIT OR Apache-2.0 |
 | rustls-webpki | 0.103.17 | ISC |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 |
+| rusty-fork | 0.3.1 | MIT/Apache-2.0 |
+| rustybuzz | 0.20.1 | MIT |
 | ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 |
 | self_cell | 1.3.0 | Apache-2.0 OR GPL-2.0-only |
@@ -293,12 +368,15 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 |
 | serde_json | 1.0.154 | MIT OR Apache-2.0 |
 | serde_spanned | 1.1.3 | MIT OR Apache-2.0 |
-| serde_urlencoded | 0.7.1 | MIT OR Apache-2.0 |
+| serde_urlencoded | 0.7.1 | MIT/Apache-2.0 |
 | sharded-slab | 0.1.7 | MIT |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | simd-adler32 | 0.3.10 | MIT |
 | simd_helpers | 0.1.0 | MIT |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 |
+| similar | 2.7.0 | Apache-2.0 |
+| simplecss | 0.2.2 | Apache-2.0 OR MIT |
+| siphasher | 1.0.4 | MIT OR Apache-2.0 |
 | skrifa | 0.37.0 | MIT OR Apache-2.0 |
 | skrifa | 0.44.0 | MIT OR Apache-2.0 |
 | slab | 0.4.12 | MIT |
@@ -312,15 +390,18 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | static_assertions | 1.1.0 | MIT OR Apache-2.0 |
 | strict-num | 0.1.1 | MIT |
 | subtle | 2.6.1 | BSD-3-Clause |
-| svg_fmt | 0.4.5 | MIT OR Apache-2.0 |
+| svg_fmt | 0.4.5 | MIT/Apache-2.0 |
+| svgtypes | 0.15.3 | Apache-2.0 OR MIT |
 | swash | 0.2.10 | Apache-2.0 OR MIT |
-| symlink | 0.1.0 | MIT OR Apache-2.0 |
+| symlink | 0.1.0 | MIT/Apache-2.0 |
 | syn | 2.0.119 | MIT OR Apache-2.0 |
 | syn | 3.0.10 | MIT OR Apache-2.0 |
 | sync_wrapper | 1.0.2 | Apache-2.0 |
 | synstructure | 0.14.0 | MIT |
 | sys-locale | 0.3.2 | MIT OR Apache-2.0 |
 | target-features | 0.1.6 | MIT OR Apache-2.0 |
+| tempfile | 3.27.0 | MIT OR Apache-2.0 |
+| termcolor | 1.4.1 | Unlicense OR MIT |
 | thiserror | 1.0.69 | MIT OR Apache-2.0 |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 |
 | thiserror-impl | 1.0.69 | MIT OR Apache-2.0 |
@@ -329,6 +410,7 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | tiff | 0.11.3 | MIT |
 | time | 0.3.55 | MIT OR Apache-2.0 |
 | time-core | 0.1.9 | MIT OR Apache-2.0 |
+| time-macros | 0.2.32 | MIT OR Apache-2.0 |
 | tiny-skia | 0.11.4 | BSD-3-Clause |
 | tiny-skia-path | 0.11.4 | BSD-3-Clause |
 | tinystr | 0.8.5 | Unicode-3.0 |
@@ -339,7 +421,9 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | tokio-util | 0.7.20 | MIT |
 | toml | 1.2.1+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml_edit | 0.25.19+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_parser | 1.1.5+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml_writer | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 |
 | tower | 0.5.3 | MIT |
 | tower-http | 0.6.11 | MIT |
 | tower-layer | 0.3.3 | MIT |
@@ -352,21 +436,32 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | tracing-subscriber | 0.3.23 | MIT |
 | try-lock | 0.2.5 | MIT |
 | ttf-parser | 0.25.1 | MIT OR Apache-2.0 |
+| unarray | 0.1.4 | MIT OR Apache-2.0 |
 | unicode-bidi | 0.3.18 | MIT OR Apache-2.0 |
-| unicode-ident | 1.0.27 | MIT OR Apache-2.0 OR Unicode-3.0 |
+| unicode-bidi-mirroring | 0.4.0 | MIT/Apache-2.0 |
+| unicode-ccc | 0.4.0 | MIT/Apache-2.0 |
+| unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-linebreak | 0.1.5 | Apache-2.0 |
+| unicode-properties | 0.1.5 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-script | 0.5.9 | MIT OR Apache-2.0 |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 |
+| unicode-vo | 0.1.0 | MIT/Apache-2.0 |
 | unicode-width | 0.2.3 | MIT OR Apache-2.0 |
 | untrusted | 0.9.0 | ISC |
 | url | 2.5.9 | MIT OR Apache-2.0 |
+| usvg | 0.45.1 | Apache-2.0 OR MIT |
 | utf8_iter | 1.1.0 | Apache-2.0 OR MIT |
 | utf_types | 1.0.0 | Apache-2.0 OR MIT |
 | uuid | 1.29.3 | Apache-2.0 OR MIT |
 | v_frame | 0.3.9 | BSD-2-Clause |
-| vcpkg | 0.2.15 | MIT OR Apache-2.0 |
-| version_check | 0.9.5 | MIT OR Apache-2.0 |
+| vcpkg | 0.2.15 | MIT/Apache-2.0 |
+| version_check | 0.9.5 | MIT/Apache-2.0 |
+| wait-timeout | 0.2.1 | MIT/Apache-2.0 |
 | want | 0.3.2 | MIT |
+| wasm-bindgen | 0.2.130 | MIT OR Apache-2.0 |
+| wasm-bindgen-macro | 0.2.130 | MIT OR Apache-2.0 |
+| wasm-bindgen-macro-support | 0.2.130 | MIT OR Apache-2.0 |
+| wasm-bindgen-shared | 0.2.130 | MIT OR Apache-2.0 |
 | web-time | 1.1.0 | MIT OR Apache-2.0 |
 | webpki-roots | 1.0.12 | CDLA-Permissive-2.0 |
 | weezl | 0.1.12 | MIT OR Apache-2.0 |
@@ -375,6 +470,7 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | wgpu-core-deps-windows-linux-android | 27.0.0 | MIT OR Apache-2.0 |
 | wgpu-hal | 27.0.4 | MIT OR Apache-2.0 |
 | wgpu-types | 27.0.1 | MIT OR Apache-2.0 |
+| winapi-util | 0.1.11 | Unlicense OR MIT |
 | window_clipboard | 0.5.1 | MIT |
 | windows | 0.58.0 | MIT OR Apache-2.0 |
 | windows | 0.62.2 | MIT OR Apache-2.0 |
@@ -404,8 +500,10 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | winit | 0.30.13 | Apache-2.0 |
 | winnow | 1.0.5 | MIT |
 | winresource | 0.1.34 | MIT |
+| wiremock | 0.6.5 | MIT/Apache-2.0 |
 | writeable | 0.6.4 | Unicode-3.0 |
 | xml-rs | 0.8.29 | MIT |
+| xmlwriter | 0.1.0 | MIT |
 | y4m | 0.8.0 | MIT |
 | yazi | 0.2.2 | Apache-2.0 OR MIT |
 | yoke | 0.8.4 | Unicode-3.0 |
@@ -420,9 +518,12 @@ Generated from `Cargo.lock` on 2026-11-23 and updated on 2026-11-25. The table u
 | zerotrie | 0.2.5 | Unicode-3.0 |
 | zerovec | 0.11.9 | Unicode-3.0 |
 | zerovec-derive | 0.11.7 | Unicode-3.0 |
+| zlib-rs | 0.6.8 | Zlib |
 | zmij | 1.0.23 | MIT |
+| zune-core | 0.4.12 | MIT OR Apache-2.0 OR Zlib |
 | zune-core | 0.5.3 | MIT OR Apache-2.0 OR Zlib |
 | zune-inflate | 0.2.54 | MIT OR Apache-2.0 OR Zlib |
+| zune-jpeg | 0.4.21 | MIT OR Apache-2.0 OR Zlib |
 | zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib |
 
 Workspace crates (not listed above): iced-gallery, wallora-app, wallora-core, wallora-windows.

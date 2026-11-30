@@ -183,6 +183,7 @@ struct PaginatedSearchState {
     total: Option<u64>,
     seed: Option<String>,
     status: DiscoveryStatus,
+    pending_warm_replace: bool,
 }
 
 impl PaginatedSearchState {
@@ -201,6 +202,7 @@ impl PaginatedSearchState {
             total: None,
             seed: None,
             status: DiscoveryStatus::Idle,
+            pending_warm_replace: false,
         }
     }
 
@@ -215,6 +217,7 @@ impl PaginatedSearchState {
         self.last_page = None;
         self.total = None;
         self.seed = None;
+        self.pending_warm_replace = false;
         self.status = DiscoveryStatus::Idle;
     }
 
@@ -268,7 +271,28 @@ impl PaginatedSearchState {
         self.last_page = None;
         self.total = None;
         self.seed = None;
+        self.pending_warm_replace = false;
         self.status = DiscoveryStatus::Loading;
+        self.in_flight = Some(1);
+        PageRequest {
+            generation: self.generation,
+            scope: scope.clone(),
+            page: 1,
+            query: self.query_for_page(q, 1),
+        }
+    }
+
+    fn reload_keeping_warm(&mut self, scope: &SessionScope, q: String) -> PageRequest {
+        if self.items.is_empty() {
+            return self.reload(scope, q);
+        }
+        self.generation = self.generation.saturating_add(1);
+        self.seen.clear();
+        self.fetched_pages.clear();
+        self.last_page = None;
+        self.seed = None;
+        self.pending_warm_replace = true;
+        self.status = DiscoveryStatus::Ready;
         self.in_flight = Some(1);
         PageRequest {
             generation: self.generation,
@@ -280,6 +304,7 @@ impl PaginatedSearchState {
 
     fn request_page(&mut self, scope: &SessionScope, q: String, page: u32) -> Option<PageRequest> {
         if page == 0
+            || (page != 1 && self.pending_warm_replace)
             || self.fetched_pages.contains(&page)
             || self.in_flight.is_some()
             || self.last_page.is_some_and(|last| page > last)
@@ -333,6 +358,10 @@ impl PaginatedSearchState {
         match result {
             Ok(page_data) => {
                 on_success(&page_data);
+                if self.pending_warm_replace {
+                    self.items.clear();
+                    self.pending_warm_replace = false;
+                }
                 self.fetched_pages.insert(page);
                 self.last_page = Some(page_data.meta.last_page);
                 self.total = Some(page_data.meta.total);
@@ -542,6 +571,16 @@ impl TagPageController {
         let page = self
             .listing
             .reload(&self.scope, QueryToken::tag_id(tag_id).render());
+        Some(TagLoadRequests { metadata, page })
+    }
+
+    /// Refreshes both metadata and page 1 while keeping warm items visible if page 1 fails.
+    pub fn refresh_keeping_warm(&mut self) -> Option<TagLoadRequests> {
+        let tag_id = self.tag_id?;
+        let metadata = self.reload_metadata(tag_id);
+        let page = self
+            .listing
+            .reload_keeping_warm(&self.scope, QueryToken::tag_id(tag_id).render());
         Some(TagLoadRequests { metadata, page })
     }
 
@@ -836,6 +875,12 @@ impl UploaderController {
     pub fn refresh(&mut self) -> Option<PageRequest> {
         let q = self.search_query_string()?;
         Some(self.listing.reload(&self.scope, q))
+    }
+
+    /// Refreshes page 1 while keeping warm items visible if page 1 fails.
+    pub fn refresh_keeping_warm(&mut self) -> Option<PageRequest> {
+        let q = self.search_query_string()?;
+        Some(self.listing.reload_keeping_warm(&self.scope, q))
     }
 
     pub fn set_purity(&mut self, purity: PurityMask) -> Option<PageRequest> {

@@ -1,12 +1,17 @@
-use iced::widget::{Id, button, container, row, text};
+use iced::widget::{Id, container, row, text};
 use iced::{Alignment, Element, Length, widget::column};
 use wallora_core::domain::{TopRange, Wallpaper};
 use wallora_core::services::{
     DiscoveryController, DiscoveryView, SiteGapAction, UnsupportedFeature,
 };
 
+use crate::icons::Icon;
 use crate::message::{GalleryKind, Message};
-use crate::theme::{card_style, palette, pill_button_style};
+use crate::theme::{FONT_MEDIUM, FONT_MONO, FONT_SEMIBOLD, bento_card_style, palette};
+use crate::views::top_range_label;
+use crate::widgets::apple_chrome::{
+    SegmentedItem, handoff_disclosure_row, segmented_control, toolbar_pill_button,
+};
 use crate::widgets::gallery_grid::{self, GalleryGridView, GridMetrics};
 use crate::widgets::thumbnail::ThumbnailViewState;
 
@@ -26,34 +31,21 @@ where
 {
     pub controller: &'a DiscoveryController,
     pub scrollable_id: &'a Id,
+    pub gallery_focus_id: &'a Id,
+    pub retry_focus_id: &'a Id,
     pub metrics: &'a GridMetrics,
     pub selected: Option<usize>,
+    pub hovered: Option<usize>,
+    pub hover_scale: f32,
+    pub tile_fit_cover: bool,
+    pub always_show_meta: bool,
+    pub solid_fallback: bool,
     pub is_guest: bool,
+    pub offline_cached_visible: bool,
     pub site_gaps_expanded: bool,
+    pub compact_height: bool,
+    pub compact_width: bool,
     pub thumbnail_state: F,
-}
-
-fn site_gap_card<'a>(
-    title: &'a str,
-    explanation: &'a str,
-    button_label: &'a str,
-    on_press: Message,
-) -> Element<'a, Message> {
-    container(
-        column![
-            text(title).size(13).color(palette::TEXT_PRIMARY),
-            text(explanation).size(11).color(palette::TEXT_SECONDARY),
-            button(text(button_label).size(12))
-                .padding([5, 10])
-                .on_press(on_press)
-                .style(pill_button_style(false)),
-        ]
-        .spacing(6),
-    )
-    .padding(10)
-    .width(Length::Fixed(290.0))
-    .style(card_style(palette::MUTED, 1.0))
-    .into()
 }
 
 pub fn view<'a, F>(state: HomeViewState<'a, F>) -> Element<'a, Message>
@@ -65,140 +57,178 @@ where
     let is_toplist = matches!(active_view, DiscoveryView::Toplist { .. });
     let is_random = matches!(active_view, DiscoveryView::Random);
 
-    let feed_tabs = row![
-        button(text("Latest").size(13))
-            .padding([7, 14])
-            .on_press(Message::HomeSelectLatest)
-            .style(pill_button_style(is_latest)),
-        button(text("Toplist").size(13))
-            .padding([7, 14])
-            .on_press(Message::HomeSelectToplist)
-            .style(pill_button_style(is_toplist)),
-        button(text("Random").size(13))
-            .padding([7, 14])
-            .on_press(Message::HomeSelectRandom)
-            .style(pill_button_style(is_random)),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    let feed_tabs = segmented_control(
+        vec![
+            SegmentedItem {
+                id: Id::new("home-tab-latest"),
+                label: "Latest",
+                icon: Some(Icon::Sparkles),
+                active: is_latest,
+                message: Message::HomeSelectLatest,
+            },
+            SegmentedItem {
+                id: Id::new("home-tab-toplist"),
+                label: "Toplist",
+                icon: Some(Icon::Flame),
+                active: is_toplist,
+                message: Message::HomeSelectToplist,
+            },
+            SegmentedItem {
+                id: Id::new("home-tab-random"),
+                label: "Random",
+                icon: Some(Icon::Shuffle),
+                active: is_random,
+                message: Message::HomeSelectRandom,
+            },
+        ],
+        state.compact_width || state.compact_height,
+    );
 
     let refresh_label = if is_random { "New Random" } else { "Refresh" };
-    let refresh_btn = button(text(refresh_label).size(13))
-        .padding([7, 14])
-        .on_press(Message::GalleryRefresh(GalleryKind::Home));
+    let refresh_btn = toolbar_pill_button(
+        Id::new("home-refresh"),
+        Icon::Refresh,
+        refresh_label,
+        false,
+        Some(Message::GalleryRefresh(GalleryKind::Home)),
+    );
 
     let mut title_row = row![
-        text("Home").size(24).color(palette::TEXT_PRIMARY),
+        text("Browse")
+            .size(if state.compact_height { 19 } else { 22 })
+            .font(FONT_SEMIBOLD)
+            .color(palette::TEXT_PRIMARY),
         feed_tabs,
         refresh_btn,
     ]
-    .spacing(16)
+    .spacing(if state.compact_width { 8 } else { 12 })
     .align_y(Alignment::Center);
 
     if let Some(total) = state.controller.total() {
         title_row = title_row.push(
             text(format!("{total} results"))
-                .size(13)
+                .size(12)
+                .font(FONT_MONO)
                 .color(palette::TEXT_SECONDARY),
         );
     }
-    if is_random && let Some(seed) = state.controller.seed() {
-        title_row = title_row.push(text(format!("Seed: {seed}")).size(12).color(palette::MUTED));
-    }
 
-    let mut header = column![title_row].spacing(10);
+    let mut header = column![title_row.wrap().vertical_spacing(6)].spacing(8);
 
     if let DiscoveryView::Toplist { range } = active_view {
-        let range_row = ALL_TOP_RANGES
+        let range_items: Vec<SegmentedItem<'_, Message>> = ALL_TOP_RANGES
             .into_iter()
-            .fold(
-                row![text("Range:").size(13).color(palette::TEXT_SECONDARY)].spacing(6),
-                |r, option| {
-                    let active = option == range;
-                    r.push(
-                        button(text(option.as_param()).size(12))
-                            .padding([5, 10])
-                            .on_press(Message::HomeSelectTopRange(option))
-                            .style(pill_button_style(active)),
-                    )
-                },
-            )
-            .align_y(Alignment::Center);
+            .map(|option| SegmentedItem {
+                id: Id::from(format!("home-range-{}", option.as_param())),
+                label: top_range_label(option),
+                icon: None,
+                active: option == range,
+                message: Message::HomeSelectTopRange(option),
+            })
+            .collect();
+        let range_row = row![
+            text("Range")
+                .size(12)
+                .font(FONT_MEDIUM)
+                .color(palette::TEXT_SECONDARY),
+            segmented_control(range_items, true),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .wrap()
+        .vertical_spacing(6);
         header = header.push(range_row);
     }
 
     let grid = gallery_grid::view(GalleryGridView {
         kind: GalleryKind::Home,
         scrollable_id: state.scrollable_id,
+        gallery_focus_id: state.gallery_focus_id,
+        retry_focus_id: state.retry_focus_id,
+        clear_filters_focus_id: None,
         metrics: state.metrics,
         items: state.controller.items(),
         status: state.controller.status(),
         is_loading: state.controller.is_loading(),
         total: state.controller.total(),
         selected: state.selected,
+        hovered: state.hovered,
+        hover_scale: state.hover_scale,
+        tile_fit_cover: state.tile_fit_cover,
+        always_show_meta: state.always_show_meta,
+        solid_fallback: state.solid_fallback,
         empty_message: "No wallpapers returned for this feed.",
         show_account_shortcut_on_unauthorized: state.is_guest,
+        offline_cached_visible: state.offline_cached_visible,
+        similarity_handoff_id: None,
+        show_clear_filters: false,
         thumbnail_state: state.thumbnail_state,
     });
 
-    let gaps_summary = if state.site_gaps_expanded {
-        "Website-only features with no public API route; open them in your browser."
-    } else {
-        "Hot · Homepage · Tag Directory · Few Tags / Untagged · Upload · Forums"
-    };
     let toggle_label = if state.site_gaps_expanded {
         "Hide links"
     } else {
-        "Show links (6)"
+        "On Wallhaven"
     };
     let mut gaps_col = column![
         row![
-            text("More on wallhaven.cc (API gaps)")
-                .size(12)
-                .color(palette::TEXT_PRIMARY),
-            text(gaps_summary)
+            text("Official API scope — extra web tools open on wallhaven.cc")
                 .size(12)
                 .color(palette::TEXT_SECONDARY)
                 .width(Length::Fill),
-            button(text(toggle_label).size(12))
-                .padding([4, 10])
-                .on_press(Message::HomeToggleSiteGaps)
-                .style(pill_button_style(state.site_gaps_expanded)),
+            toolbar_pill_button(
+                Id::new("home-site-gaps-toggle"),
+                Icon::ExternalLink,
+                toggle_label,
+                state.site_gaps_expanded,
+                Some(Message::HomeToggleSiteGaps),
+            ),
         ]
         .spacing(12)
         .align_y(Alignment::Center),
     ]
-    .spacing(10);
+    .spacing(8);
 
     if state.site_gaps_expanded {
         let hot_handoff = UnsupportedFeature::HotSorting.hand_off();
-        let mut cards = row![site_gap_card(
-            UnsupportedFeature::HotSorting.title(),
-            UnsupportedFeature::HotSorting.explanation(),
-            hot_handoff.label,
-            Message::OpenUnsupportedFeature(UnsupportedFeature::HotSorting),
-        )]
+        let mut cards = row![
+            container(handoff_disclosure_row(
+                Id::new("home-site-gap-hot"),
+                UnsupportedFeature::HotSorting.title(),
+                UnsupportedFeature::HotSorting.explanation(),
+                hot_handoff.label,
+                Message::OpenUnsupportedFeature(UnsupportedFeature::HotSorting),
+            ))
+            .width(Length::Fixed(320.0))
+        ]
         .spacing(10);
 
         for action in SiteGapAction::ALL {
-            cards = cards.push(site_gap_card(
-                action.title(),
-                action.explanation(),
-                action.label(),
-                Message::OpenSiteGap(action),
-            ));
+            cards = cards.push(
+                container(handoff_disclosure_row(
+                    Id::from(format!("home-site-gap-{action:?}")),
+                    action.title(),
+                    action.explanation(),
+                    action.label(),
+                    Message::OpenSiteGap(action),
+                ))
+                .width(Length::Fixed(320.0)),
+            );
         }
 
         gaps_col = gaps_col.push(cards.wrap().vertical_spacing(8));
     }
 
     let gaps_card = container(gaps_col)
-        .padding([8, 12])
+        .padding([
+            if state.compact_height { 6 } else { 8 },
+            if state.compact_width { 10 } else { 14 },
+        ])
         .width(Length::Fill)
-        .style(card_style(palette::MUTED, 1.0));
+        .style(bento_card_style());
 
     column![header, grid, gaps_card]
-        .spacing(14)
+        .spacing(if state.compact_height { 8 } else { 12 })
         .width(Length::Fill)
         .height(Length::Fill)
         .into()

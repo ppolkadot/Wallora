@@ -209,6 +209,7 @@ impl Drop for CancelOnDrop {
 enum CacheSyncNotice {
     ScopeTransition(CacheScopeTransition),
     PurgeAccount(AccountId),
+    Connectivity(CacheConnectivity),
 }
 
 /// Single-writer actor handle for the scoped thumbnail and preview cache.
@@ -332,6 +333,13 @@ impl CacheStore {
             .await
             .map_err(|_| CacheError::ShuttingDown)?;
         rx.await.map_err(|_| CacheError::ShuttingDown)?
+    }
+
+    /// Updates connectivity mode (`Online` vs `Offline`) synchronously without awaiting actor reply.
+    pub fn notify_connectivity(&self, connectivity: CacheConnectivity) {
+        let _ = self
+            .transition_tx
+            .send(CacheSyncNotice::Connectivity(connectivity));
     }
 
     /// Updates connectivity mode (`Online` vs `Offline`) for stale-hit visibility.
@@ -745,6 +753,10 @@ impl CacheActor {
                         }
                         Some(CacheSyncNotice::PurgeAccount(account_id)) => {
                             self.purge_account_entries(&account_id).await
+                        }
+                        Some(CacheSyncNotice::Connectivity(connectivity)) => {
+                            self.connectivity = connectivity;
+                            Ok(())
                         }
                         None => {
                             transitions_open = false;

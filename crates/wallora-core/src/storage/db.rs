@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use crate::domain::{
     AccountId, AccountRecord, CollectionSummary, DEFAULT_CACHE_CAP_BYTES, LocalPreferences,
-    ProxyConfig, UserSettings, UsernameVerification, validate_cache_cap_preference,
+    ProxyConfig, UiPreferences, UserSettings, UsernameVerification, validate_cache_cap_preference,
 };
 use crate::storage::migrations;
 
@@ -454,17 +454,19 @@ impl SessionStorage for SqliteStore {
     }
 
     fn load_local_preferences(&self) -> Result<LocalPreferences, StorageError> {
+        type LocalPrefsRow = (String, Option<String>, Option<i64>, Option<String>);
         let conn = self.lock_conn()?;
-        let row: Option<(String, Option<String>, Option<i64>)> = conn
+        let row: Option<LocalPrefsRow> = conn
             .query_row(
-                "SELECT proxy_mode, proxy_url, cache_cap_bytes FROM local_preferences WHERE id = 1",
+                "SELECT proxy_mode, proxy_url, cache_cap_bytes, ui_preferences_json
+                 FROM local_preferences WHERE id = 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(|err| StorageError::Query(err.to_string()))?;
 
-        let Some((mode, url, cap)) = row else {
+        let Some((mode, url, cap, ui_json)) = row else {
             return Ok(LocalPreferences::default());
         };
 
@@ -485,9 +487,15 @@ impl SessionStorage for SqliteStore {
             .and_then(|raw| u64::try_from(raw).ok())
             .and_then(|raw| validate_cache_cap_preference(raw).ok())
             .unwrap_or(DEFAULT_CACHE_CAP_BYTES);
+        let ui = ui_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<UiPreferences>(raw).ok())
+            .map(|prefs| prefs.sanitized())
+            .unwrap_or_default();
         Ok(LocalPreferences {
             proxy,
             cache_cap_bytes,
+            ui,
         })
     }
 
@@ -500,6 +508,9 @@ impl SessionStorage for SqliteStore {
             .map_err(|err| StorageError::Serialization(err.to_string()))?;
         let cache_cap =
             i64::try_from(cache_cap).map_err(|err| StorageError::Serialization(err.to_string()))?;
+        let ui = prefs.ui.sanitized();
+        let ui_json = serde_json::to_string(&ui)
+            .map_err(|err| StorageError::Serialization(err.to_string()))?;
         let (mode, url) = match &normalized {
             ProxyConfig::System => ("system", None),
             ProxyConfig::Direct => ("direct", None),
@@ -507,13 +518,14 @@ impl SessionStorage for SqliteStore {
         };
         let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT INTO local_preferences (id, proxy_mode, proxy_url, cache_cap_bytes)
-             VALUES (1, ?1, ?2, ?3)
+            "INSERT INTO local_preferences (id, proxy_mode, proxy_url, cache_cap_bytes, ui_preferences_json)
+             VALUES (1, ?1, ?2, ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET
                  proxy_mode = excluded.proxy_mode,
                  proxy_url = excluded.proxy_url,
-                 cache_cap_bytes = excluded.cache_cap_bytes",
-            params![mode, url, cache_cap],
+                 cache_cap_bytes = excluded.cache_cap_bytes,
+                 ui_preferences_json = excluded.ui_preferences_json",
+            params![mode, url, cache_cap, ui_json],
         )
         .map_err(|err| StorageError::Query(err.to_string()))?;
         Ok(())
@@ -595,6 +607,7 @@ mod tests {
         let prefs = LocalPreferences {
             proxy: ProxyConfig::Manual("http://127.0.0.1:8888/".to_string()),
             cache_cap_bytes: 3_500_000_000,
+            ..LocalPreferences::default()
         };
         store.save_local_preferences(&prefs).expect("save prefs");
         assert_eq!(store.load_local_preferences().unwrap(), prefs);
@@ -648,6 +661,7 @@ mod tests {
         let mut prefs = LocalPreferences {
             proxy: ProxyConfig::Direct,
             cache_cap_bytes: 10_000_000_000,
+            ..LocalPreferences::default()
         };
         store.save_local_preferences(&prefs).unwrap();
         assert_eq!(store.load_local_preferences().unwrap(), prefs);
@@ -725,6 +739,7 @@ mod tests {
                 .save_local_preferences(&LocalPreferences {
                     proxy: loaded.proxy.clone(),
                     cache_cap_bytes: 1_000_000_000,
+                    ..LocalPreferences::default()
                 })
                 .unwrap();
         }
@@ -746,5 +761,42 @@ mod tests {
             let _ = std::fs::remove_file(dir.join(name));
         }
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn ui_preferences_round_trip_and_sanitize_on_load() {
+        use crate::domain::BackdropMode;
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let prefs = LocalPreferences {
+            proxy: ProxyConfig::System,
+            cache_cap_bytes: DEFAULT_CACHE_CAP_BYTES,
+            ui: UiPreferences {
+                ui_scale_percent: 130,
+                tile_target_width_px: 420,
+                tile_fit_cover: false,
+                always_show_tile_meta: true,
+                inspector_open: true,
+                backdrop_mode: BackdropMode::Mica,
+                reduce_motion: Some(false),
+                macos_traffic_lights: false,
+            },
+        };
+        store.save_local_preferences(&prefs).unwrap();
+        assert_eq!(store.load_local_preferences().unwrap(), prefs);
+
+        // Malformed JSON falls back to defaults without failing boot.
+        store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "UPDATE local_preferences SET ui_preferences_json = '{not-json' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            store.load_local_preferences().unwrap().ui,
+            UiPreferences::default()
+        );
     }
 }

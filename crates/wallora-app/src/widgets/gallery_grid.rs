@@ -3,22 +3,171 @@ use std::ops::Range;
 use iced::keyboard::{Key, key::Named};
 use iced::widget::{Id, Space, button, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
-use wallora_core::domain::Wallpaper;
-use wallora_core::provider::ProviderError;
-use wallora_core::services::DiscoveryStatus;
-
-use crate::message::{GalleryKind, Message, Route};
-use crate::theme::{card_style, palette};
-use crate::widgets::thumbnail::{
-    self, TILE_CARD_H, TILE_W, ThumbnailCardProps, ThumbnailViewState,
+use wallora_core::domain::{
+    DEFAULT_TILE_TARGET_WIDTH_PX, MAX_TILE_TARGET_WIDTH_PX, MIN_TILE_TARGET_WIDTH_PX, Wallpaper,
+    WallpaperId,
 };
+use wallora_core::provider::ProviderError;
+use wallora_core::services::{DiscoveryStatus, OPEN_ON_WALLHAVEN_LABEL};
 
-pub const TILE_GAP: f32 = 12.0;
-pub const GRID_PADDING: f32 = 8.0;
-pub const SHELL_HORIZONTAL_PADDING: f32 = 48.0;
-pub const SCROLLBAR_RESERVE: f32 = 12.0;
+use crate::icons::{Icon, icon};
+use crate::message::{GalleryKind, Message, Route};
+use crate::theme::{
+    FONT_MEDIUM, FONT_SEMIBOLD, bento_card_style, card_style, palette, primary_button_style,
+    secondary_button_style, slim_scrollable_style, status_tint_style,
+};
+use crate::widgets::focus::{FocusRing, focusable_button};
+use crate::widgets::thumbnail::{self, TILE_CARD_H, ThumbnailCardProps, ThumbnailViewState};
+
+pub const TILE_GAP: f32 = 14.0;
+pub const GRID_PADDING: f32 = 10.0;
+pub const SCROLLBAR_RESERVE: f32 = 10.0;
 pub const OVERSCAN_ROWS: usize = 1;
 pub const INFINITE_SCROLL_ROWS_THRESHOLD: f32 = 2.0;
+pub const SIDEBAR_WIDTH: f32 = 236.0;
+pub const INSPECTOR_WIDTH: f32 = 320.0;
+const INSPECTOR_DOCK_MIN_WIDTH: f32 = 1100.0;
+pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1320.0, 840.0);
+pub const COMPACT_MIN_WINDOW_SIZE: (f32, f32) = (640.0, 360.0);
+/// Minimum logical client width at which compact header fits all 5 destinations without `Menu`.
+pub const HEADER_SETTINGS_INLINE_MIN_WIDTH: f32 = 600.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellBreakpoint {
+    Compact,
+    Intermediate,
+    Expanded,
+}
+
+/// Shared viewport metrics driving outer gutters, adaptive sidebar/inspector layout, Detail, and grids.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutMetrics {
+    pub window_width: f32,
+    pub window_height: f32,
+    pub breakpoint: ShellBreakpoint,
+    pub compact_height: bool,
+    pub sidebar_collapsed: bool,
+    pub sidebar_visible: bool,
+    pub inspector_open: bool,
+    pub inspector_docked: bool,
+    pub horizontal_gutter: f32,
+    pub vertical_gutter: f32,
+    pub header_height: f32,
+    pub gallery_toolbar_height: f32,
+}
+
+impl Default for LayoutMetrics {
+    fn default() -> Self {
+        Self::from_window(DEFAULT_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.1)
+    }
+}
+
+impl LayoutMetrics {
+    pub fn from_window(width: f32, height: f32) -> Self {
+        Self::from_window_state(width, height, false, false)
+    }
+
+    pub fn from_window_state(
+        width: f32,
+        height: f32,
+        sidebar_collapsed: bool,
+        inspector_open: bool,
+    ) -> Self {
+        let breakpoint = if width >= 1040.0 {
+            ShellBreakpoint::Expanded
+        } else if width >= 760.0 {
+            ShellBreakpoint::Intermediate
+        } else {
+            ShellBreakpoint::Compact
+        };
+        let compact_height = height < 480.0;
+        let sidebar_visible = breakpoint == ShellBreakpoint::Expanded && !sidebar_collapsed;
+        let inspector_docked = inspector_open && width >= INSPECTOR_DOCK_MIN_WIDTH;
+
+        let horizontal_gutter = match breakpoint {
+            ShellBreakpoint::Expanded => 20.0,
+            ShellBreakpoint::Intermediate => 18.0,
+            ShellBreakpoint::Compact => 14.0,
+        };
+        let vertical_gutter = if compact_height { 8.0 } else { 14.0 };
+        let header_height = if compact_height || breakpoint == ShellBreakpoint::Compact {
+            44.0
+        } else {
+            52.0
+        };
+        let gallery_toolbar_height = if compact_height { 44.0 } else { 52.0 };
+
+        Self {
+            window_width: width,
+            window_height: height,
+            breakpoint,
+            compact_height,
+            sidebar_collapsed,
+            sidebar_visible,
+            inspector_open,
+            inspector_docked,
+            horizontal_gutter,
+            vertical_gutter,
+            header_height,
+            gallery_toolbar_height,
+        }
+    }
+
+    pub fn is_compact_width(self) -> bool {
+        self.breakpoint == ShellBreakpoint::Compact
+    }
+
+    /// Moves `Settings` behind a labelled `Menu` only when the compact top header would overflow.
+    pub fn show_settings_in_menu(self) -> bool {
+        self.window_width < HEADER_SETTINGS_INLINE_MIN_WIDTH
+    }
+
+    pub fn can_dock_inspector(self) -> bool {
+        self.window_width >= INSPECTOR_DOCK_MIN_WIDTH
+    }
+
+    pub fn header_account_max_chars(self) -> usize {
+        match self.breakpoint {
+            ShellBreakpoint::Compact => 11,
+            ShellBreakpoint::Intermediate => 14,
+            ShellBreakpoint::Expanded => 18,
+        }
+    }
+
+    pub fn body_width(self) -> f32 {
+        let sidebar_used = if self.sidebar_visible {
+            SIDEBAR_WIDTH
+        } else {
+            0.0
+        };
+        (self.window_width - sidebar_used - self.horizontal_gutter * 2.0).max(220.0)
+    }
+
+    pub fn gallery_avail_width(
+        self,
+        has_secondary_sidebar: bool,
+        secondary_width: f32,
+        has_inspector: bool,
+    ) -> f32 {
+        let mut w = self.body_width();
+        if has_secondary_sidebar && self.breakpoint != ShellBreakpoint::Compact {
+            w -= secondary_width + 16.0;
+        }
+        if has_inspector && self.inspector_docked {
+            w -= INSPECTOR_WIDTH + 16.0;
+        }
+        w.max(220.0)
+    }
+
+    pub fn gallery_avail_height(self) -> f32 {
+        let top_bar = if self.sidebar_visible {
+            self.gallery_toolbar_height
+        } else {
+            self.header_height + self.gallery_toolbar_height
+        };
+        (self.window_height - top_bar - self.vertical_gutter * 2.0).max(120.0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GridKey {
@@ -53,27 +202,62 @@ impl GridKey {
 #[derive(Debug, Clone)]
 pub struct GridMetrics {
     pub window_width: f32,
+    pub avail_width: f32,
     pub viewport_width: Option<f32>,
     pub viewport_height: f32,
     pub scroll_y: f32,
+    pub tile_target_width: f32,
+    pub compact_height: bool,
 }
 
 impl Default for GridMetrics {
     fn default() -> Self {
+        let layout = LayoutMetrics::default();
         Self {
-            window_width: 1280.0,
+            window_width: layout.window_width,
+            avail_width: layout.body_width(),
             viewport_width: None,
-            viewport_height: 580.0,
+            viewport_height: layout.gallery_avail_height(),
             scroll_y: 0.0,
+            tile_target_width: f32::from(DEFAULT_TILE_TARGET_WIDTH_PX),
+            compact_height: layout.compact_height,
         }
     }
 }
 
 impl GridMetrics {
+    #[cfg(test)]
     pub fn set_window_size(&mut self, width: f32, height: f32) {
-        self.window_width = width;
+        let layout = LayoutMetrics::from_window(width, height);
+        self.set_layout_with_compact(
+            width,
+            layout.body_width(),
+            layout.gallery_avail_height(),
+            layout.compact_height,
+        );
+    }
+
+    pub fn set_layout(&mut self, window_width: f32, avail_width: f32, avail_height: f32) {
+        self.window_width = window_width;
+        self.avail_width = avail_width.max(220.0);
         self.viewport_width = None;
-        self.viewport_height = (height - 220.0).max(240.0);
+        self.viewport_height = avail_height.max(120.0);
+    }
+
+    pub fn set_layout_with_compact(
+        &mut self,
+        window_width: f32,
+        avail_width: f32,
+        avail_height: f32,
+        compact_height: bool,
+    ) {
+        self.set_layout(window_width, avail_width, avail_height);
+        self.compact_height = compact_height;
+    }
+
+    pub fn set_tile_target_width(&mut self, target_px: u16) {
+        self.tile_target_width =
+            f32::from(target_px.clamp(MIN_TILE_TARGET_WIDTH_PX, MAX_TILE_TARGET_WIDTH_PX));
     }
 
     pub fn update_scroll(&mut self, offset_y: f32, viewport_width: f32, viewport_height: f32) {
@@ -86,16 +270,37 @@ impl GridMetrics {
         }
     }
 
+    pub fn usable_width(&self) -> f32 {
+        let avail = self.viewport_width.unwrap_or(self.avail_width).max(220.0);
+        (avail - GRID_PADDING * 2.0 - SCROLLBAR_RESERVE).max(200.0)
+    }
+
     pub fn columns(&self) -> usize {
-        let avail = self
-            .viewport_width
-            .unwrap_or_else(|| (self.window_width - SHELL_HORIZONTAL_PADDING).max(TILE_W));
-        let usable = (avail - GRID_PADDING * 2.0 - SCROLLBAR_RESERVE).max(TILE_W);
-        ((usable + TILE_GAP) / (TILE_W + TILE_GAP)).floor().max(1.0) as usize
+        let usable = self.usable_width();
+        let target = self.tile_target_width.clamp(
+            f32::from(MIN_TILE_TARGET_WIDTH_PX),
+            f32::from(MAX_TILE_TARGET_WIDTH_PX),
+        );
+        ((usable + TILE_GAP) / (target + TILE_GAP)).floor().max(1.0) as usize
+    }
+
+    pub fn tile_width(&self) -> f32 {
+        let usable = self.usable_width();
+        let cols = self.columns() as f32;
+        ((usable - TILE_GAP * (cols - 1.0)) / cols).max(160.0)
+    }
+
+    pub fn tile_height(&self) -> f32 {
+        let max_h = if self.compact_height {
+            TILE_CARD_H
+        } else {
+            340.0
+        };
+        (self.tile_width() / 1.6).round().clamp(132.0, max_h)
     }
 
     pub fn row_height(&self) -> f32 {
-        TILE_CARD_H + TILE_GAP
+        self.tile_height() + TILE_GAP
     }
 
     pub fn total_rows(&self, item_count: usize) -> usize {
@@ -113,6 +318,11 @@ impl GridMetrics {
         GRID_PADDING * 2.0 + rows as f32 * self.row_height() - TILE_GAP
     }
 
+    pub fn clamped_scroll_y(&self, item_count: usize) -> f32 {
+        let max_offset = (self.total_content_height(item_count) - self.viewport_height).max(0.0);
+        self.scroll_y.min(max_offset)
+    }
+
     /// Inclusive visible row range with [`OVERSCAN_ROWS`] padding above and below.
     pub fn visible_row_range(&self, item_count: usize) -> (usize, usize) {
         let total = self.total_rows(item_count);
@@ -120,7 +330,9 @@ impl GridMetrics {
             return (0, 0);
         }
         let rh = self.row_height();
-        let grid_scroll = (self.scroll_y - GRID_PADDING).max(0.0);
+        // Iced clamps its translation as soon as content or the viewport changes.
+        // Use the same bounded row offset before the next viewport event arrives.
+        let grid_scroll = (self.clamped_scroll_y(item_count) - GRID_PADDING).max(0.0);
         let first = ((grid_scroll / rh).floor().max(0.0) as usize).saturating_sub(OVERSCAN_ROWS);
         let last_visible =
             (((grid_scroll + self.viewport_height - 1.0).max(0.0) / rh).floor()) as usize;
@@ -198,7 +410,7 @@ impl GridMetrics {
         } else {
             GRID_PADDING + row_idx as f32 * rh
         };
-        let bottom = GRID_PADDING + row_idx as f32 * rh + TILE_CARD_H;
+        let bottom = GRID_PADDING + row_idx as f32 * rh + self.tile_height();
         if top < self.scroll_y {
             Some(top)
         } else if bottom > self.scroll_y + self.viewport_height {
@@ -215,15 +427,38 @@ where
 {
     pub kind: GalleryKind,
     pub scrollable_id: &'a Id,
+    pub gallery_focus_id: &'a Id,
+    pub retry_focus_id: &'a Id,
+    pub clear_filters_focus_id: Option<&'a Id>,
     pub metrics: &'a GridMetrics,
     pub items: &'a [Wallpaper],
     pub status: &'a DiscoveryStatus,
     pub is_loading: bool,
     pub total: Option<u64>,
     pub selected: Option<usize>,
+    pub hovered: Option<usize>,
+    pub hover_scale: f32,
+    pub tile_fit_cover: bool,
+    pub always_show_meta: bool,
+    pub solid_fallback: bool,
     pub empty_message: &'a str,
     pub show_account_shortcut_on_unauthorized: bool,
+    pub offline_cached_visible: bool,
+    pub similarity_handoff_id: Option<&'a WallpaperId>,
+    pub show_clear_filters: bool,
     pub thumbnail_state: F,
+}
+
+fn gallery_empty_refresh_id(kind: GalleryKind) -> Id {
+    Id::from(format!("gallery-{kind:?}-empty-refresh"))
+}
+
+fn gallery_error_account_id(kind: GalleryKind) -> Id {
+    Id::from(format!("gallery-{kind:?}-error-account"))
+}
+
+fn gallery_similar_handoff_id(kind: GalleryKind) -> Id {
+    Id::from(format!("gallery-{kind:?}-similar-handoff"))
 }
 
 pub fn view<'a, F>(state: GalleryGridView<'a, F>) -> Element<'a, Message>
@@ -235,6 +470,8 @@ where
     }
 
     let cols = state.metrics.columns();
+    let tile_w = state.metrics.tile_width();
+    let tile_h = state.metrics.tile_height();
     let total_rows = state.metrics.total_rows(state.items.len());
     let (first_row, last_row) = state.metrics.visible_row_range(state.items.len());
     let rh = state.metrics.row_height();
@@ -250,16 +487,26 @@ where
         for c in 0..cols {
             let idx = r * cols + c;
             if idx >= state.items.len() {
-                break;
+                r_row = r_row.push(Space::new().width(tile_w).height(tile_h));
+                continue;
             }
             let wallpaper = &state.items[idx];
             let thumb_state = (state.thumbnail_state)(wallpaper);
+            let is_hovered = state.hovered == Some(idx);
+            let tile_scale = if is_hovered { state.hover_scale } else { 1.0 };
             r_row = r_row.push(thumbnail::view(ThumbnailCardProps {
                 kind: state.kind,
                 index: idx,
                 wallpaper,
                 state: thumb_state,
                 selected: state.selected == Some(idx),
+                hovered: is_hovered,
+                width: tile_w,
+                height: tile_h,
+                hover_scale: tile_scale,
+                tile_fit_cover: state.tile_fit_cover,
+                always_show_meta: state.always_show_meta,
+                solid_fallback: state.solid_fallback,
             }));
         }
         grid_rows = grid_rows.push(r_row);
@@ -272,21 +519,53 @@ where
     }
 
     let footer: Element<'a, Message> = match state.status {
-        DiscoveryStatus::Failed { error, .. } => container(
-            row![
-                text(error.user_message()).size(13).color(palette::DANGER),
-                button(text("Retry").size(13))
-                    .padding([6, 14])
-                    .on_press(Message::GalleryRetry(state.kind)),
+        DiscoveryStatus::Failed { error, .. } => {
+            let retry_btn = FocusRing::new(
+                state.retry_focus_id.clone(),
+                button(text("Retry").size(13).font(FONT_SEMIBOLD))
+                    .padding([7, 16])
+                    .on_press(Message::GalleryRetry(state.kind))
+                    .style(primary_button_style()),
+            )
+            .on_activate(Message::GalleryRetry(state.kind))
+            .radius(999.0);
+
+            let mut footer_row = row![
+                text(error.user_message())
+                    .size(13)
+                    .color(palette::ERROR_TEXT),
+                retry_btn,
             ]
             .spacing(12)
-            .align_y(Alignment::Center),
-        )
-        .padding([12, 0])
-        .into(),
+            .align_y(Alignment::Center);
+
+            if *error == ProviderError::Forbidden
+                && let Some(similar_id) = state.similarity_handoff_id
+            {
+                footer_row = footer_row.push(
+                    text("Wallhaven refused this similar search")
+                        .size(13)
+                        .color(palette::WARNING),
+                );
+                footer_row = footer_row.push(focusable_button(
+                    gallery_similar_handoff_id(state.kind),
+                    button(text(OPEN_ON_WALLHAVEN_LABEL).size(13))
+                        .padding([7, 14])
+                        .style(secondary_button_style()),
+                    Some(Message::SearchOpenSimilarWallpaperHandOff(
+                        similar_id.clone(),
+                    )),
+                ));
+            }
+
+            container(footer_row.wrap().vertical_spacing(8))
+                .padding([12, 0])
+                .into()
+        }
         _ if state.is_loading => container(
-            text("Loading more wallpapers...")
+            text("Loading more wallpapers…")
                 .size(13)
+                .font(FONT_MEDIUM)
                 .color(palette::TEXT_SECONDARY),
         )
         .padding([12, 0])
@@ -296,7 +575,7 @@ where
                 Some(total) => format!("Showing {} of {} wallpapers", state.items.len(), total),
                 None => format!("Showing {} wallpapers", state.items.len()),
             };
-            container(text(summary).size(12).color(palette::MUTED))
+            container(text(summary).size(12).color(palette::TEXT_SECONDARY))
                 .padding([12, 0])
                 .into()
         }
@@ -304,17 +583,54 @@ where
     grid_rows = grid_rows.push(footer);
 
     let kind = state.kind;
-    scrollable(container(grid_rows).padding(GRID_PADDING))
-        .id(state.scrollable_id.clone())
+    let grid_scroll = FocusRing::new(
+        state.gallery_focus_id.clone(),
+        scrollable(container(grid_rows).padding(GRID_PADDING))
+            .id(state.scrollable_id.clone())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(slim_scrollable_style())
+            .on_scroll(move |vp| Message::GalleryScrolled {
+                kind,
+                offset_y: vp.absolute_offset().y,
+                viewport_width: vp.bounds().width,
+                viewport_height: vp.bounds().height,
+                content_height: vp.content_bounds().height,
+            }),
+    )
+    .on_command_wheel(|y| Message::AdjustTileTargetWidth(if y > 0.0 { 24 } else { -24 }))
+    .focus_on_click(true)
+    .radius(12.0);
+
+    let offline_banner: Element<'_, Message> = if state.offline_cached_visible {
+        container(
+            container(
+                row![
+                    icon(Icon::WifiOff, 14.0, palette::WARNING),
+                    text("Offline. Showing cached wallpapers")
+                        .size(13)
+                        .font(FONT_MEDIUM)
+                        .color(palette::WARNING),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(status_tint_style(palette::WARNING)),
+        )
+        .padding(iced::Padding {
+            bottom: 8.0,
+            ..iced::Padding::ZERO
+        })
+        .into()
+    } else {
+        Space::new().into()
+    };
+    // Keep the scrollable in the same widget-tree slot when the banner changes.
+    column![offline_banner, grid_scroll]
         .width(Length::Fill)
         .height(Length::Fill)
-        .on_scroll(move |vp| Message::GalleryScrolled {
-            kind,
-            offset_y: vp.absolute_offset().y,
-            viewport_width: vp.bounds().width,
-            viewport_height: vp.bounds().height,
-            content_height: vp.content_bounds().height,
-        })
         .into()
 }
 
@@ -324,61 +640,149 @@ where
 {
     let inner: Element<'a, Message> = match state.status {
         DiscoveryStatus::Idle | DiscoveryStatus::Loading => container(
-            text("Loading wallpapers...")
-                .size(15)
-                .color(palette::TEXT_SECONDARY),
-        )
-        .padding(24)
-        .style(card_style(palette::MUTED, 1.0))
-        .into(),
-        DiscoveryStatus::Empty => container(
             column![
-                text(state.empty_message)
+                icon(Icon::Sparkles, 24.0, palette::ACCENT),
+                text("Loading wallpapers…")
                     .size(15)
+                    .font(FONT_MEDIUM)
                     .color(palette::TEXT_PRIMARY),
-                button(text("Refresh").size(13))
-                    .padding([8, 16])
-                    .on_press(Message::GalleryRefresh(state.kind)),
             ]
-            .spacing(12)
+            .spacing(10)
             .align_x(Alignment::Center),
         )
-        .padding(24)
-        .style(card_style(palette::MUTED, 1.0))
+        .padding(28)
+        .style(bento_card_style())
         .into(),
+        DiscoveryStatus::Empty => {
+            let mut actions = row![focusable_button(
+                gallery_empty_refresh_id(state.kind),
+                button(
+                    row![
+                        icon(Icon::Refresh, 14.0, palette::TEXT_PRIMARY),
+                        text("Refresh").size(13).font(FONT_MEDIUM),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                )
+                .padding([8, 16])
+                .style(secondary_button_style()),
+                Some(Message::GalleryRefresh(state.kind)),
+            )]
+            .spacing(10)
+            .align_y(Alignment::Center);
+            if state.show_clear_filters {
+                let clear_btn: Element<'a, Message> =
+                    if let Some(clear_id) = state.clear_filters_focus_id {
+                        FocusRing::new(
+                            clear_id.clone(),
+                            button(text("Clear filters").size(13).font(FONT_MEDIUM))
+                                .padding([8, 16])
+                                .on_press(Message::SearchClear)
+                                .style(secondary_button_style()),
+                        )
+                        .on_activate(Message::SearchClear)
+                        .radius(9.0)
+                        .into()
+                    } else {
+                        button(text("Clear filters").size(13).font(FONT_MEDIUM))
+                            .padding([8, 16])
+                            .on_press(Message::SearchClear)
+                            .style(secondary_button_style())
+                            .into()
+                    };
+                actions = actions.push(clear_btn);
+            }
+            container(
+                column![
+                    icon(Icon::Search, 24.0, palette::TEXT_SECONDARY),
+                    text(state.empty_message)
+                        .size(15)
+                        .font(FONT_MEDIUM)
+                        .color(palette::TEXT_PRIMARY),
+                    actions,
+                ]
+                .spacing(12)
+                .align_x(Alignment::Center),
+            )
+            .padding(28)
+            .style(bento_card_style())
+            .into()
+        }
         DiscoveryStatus::Failed { error, .. } => {
             let mut actions = row![
-                button(text("Retry").size(13))
-                    .padding([8, 16])
-                    .on_press(Message::GalleryRetry(state.kind)),
+                FocusRing::new(
+                    state.retry_focus_id.clone(),
+                    button(text("Retry").size(13).font(FONT_SEMIBOLD))
+                        .padding([8, 18])
+                        .on_press(Message::GalleryRetry(state.kind))
+                        .style(primary_button_style()),
+                )
+                .on_activate(Message::GalleryRetry(state.kind))
+                .radius(999.0),
             ]
             .spacing(10)
             .align_y(Alignment::Center);
 
             if *error == ProviderError::Unauthorized && state.show_account_shortcut_on_unauthorized
             {
-                actions = actions.push(
+                actions = actions.push(focusable_button(
+                    gallery_error_account_id(state.kind),
                     button(text("Open Account").size(13))
                         .padding([8, 16])
-                        .on_press(Message::Navigate(Route::Account)),
-                );
+                        .style(secondary_button_style()),
+                    Some(Message::Navigate(Route::Account)),
+                ));
             }
+
+            let is_similar_forbidden =
+                *error == ProviderError::Forbidden && state.similarity_handoff_id.is_some();
+            if is_similar_forbidden && let Some(similar_id) = state.similarity_handoff_id {
+                actions = actions.push(focusable_button(
+                    gallery_similar_handoff_id(state.kind),
+                    button(text(OPEN_ON_WALLHAVEN_LABEL).size(13))
+                        .padding([8, 16])
+                        .style(secondary_button_style()),
+                    Some(Message::SearchOpenSimilarWallpaperHandOff(
+                        similar_id.clone(),
+                    )),
+                ));
+            }
+
+            let (heading, heading_color, message_text, border_color) = match error {
+                ProviderError::RateLimited { .. } => (
+                    "Rate limit reached",
+                    palette::WARNING,
+                    error.user_message(),
+                    palette::WARNING,
+                ),
+                ProviderError::Forbidden if is_similar_forbidden => (
+                    "Wallhaven refused this similar search",
+                    palette::ERROR_TEXT,
+                    error.user_message(),
+                    palette::ERROR_TEXT,
+                ),
+                _ => (
+                    "Could not load wallpapers",
+                    palette::ERROR_TEXT,
+                    error.user_message(),
+                    palette::ERROR_TEXT,
+                ),
+            };
 
             container(
                 column![
-                    text("Could not load wallpapers")
+                    text(heading)
                         .size(16)
-                        .color(palette::DANGER),
-                    text(error.user_message())
-                        .size(13)
-                        .color(palette::TEXT_SECONDARY),
+                        .font(FONT_SEMIBOLD)
+                        .color(heading_color),
+                    text(message_text).size(13).color(palette::TEXT_SECONDARY),
                     actions,
                 ]
                 .spacing(10)
                 .align_x(Alignment::Center),
             )
-            .padding(24)
-            .style(card_style(palette::DANGER, 1.0))
+            .padding(28)
+            .style(card_style(border_color, 1.0))
             .into()
         }
         DiscoveryStatus::Ready => container(
@@ -386,8 +790,8 @@ where
                 .size(14)
                 .color(palette::TEXT_SECONDARY),
         )
-        .padding(24)
-        .style(card_style(palette::MUTED, 1.0))
+        .padding(28)
+        .style(bento_card_style())
         .into(),
     };
 
@@ -404,42 +808,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn columns_adapt_to_viewport_and_window_width() {
+    fn columns_adapt_to_viewport_zoom_and_high_res_widths() {
         let mut m = GridMetrics::default();
-        // 1280 - 48 shell - 16 grid - 12 scrollbar = 1204 -> 4 columns of 264 + 12 gap
+        assert_eq!(m.columns(), 3);
+
+        m.set_tile_target_width(220);
+        m.update_scroll(0.0, 2400.0, 1200.0);
+        assert!(m.columns() >= 9);
+
+        m.set_tile_target_width(540);
         assert_eq!(m.columns(), 4);
 
-        m.set_window_size(600.0, 800.0);
+        m.set_window_size(500.0, 800.0);
+        m.set_tile_target_width(300);
         assert_eq!(m.columns(), 1);
+    }
 
-        m.update_scroll(0.0, 1450.0, 700.0);
-        assert_eq!(m.columns(), 5);
+    #[test]
+    fn layout_metrics_cover_breakpoints_sidebar_inspector_and_compact_720x370() {
+        let cases = [
+            (640.0, ShellBreakpoint::Compact, false, 14.0, 1usize),
+            (700.0, ShellBreakpoint::Compact, false, 14.0, 2usize),
+            (759.0, ShellBreakpoint::Compact, false, 14.0, 2usize),
+            (760.0, ShellBreakpoint::Intermediate, false, 18.0, 2usize),
+            (1039.0, ShellBreakpoint::Intermediate, false, 18.0, 3usize),
+            (1040.0, ShellBreakpoint::Expanded, true, 20.0, 2usize),
+            (1280.0, ShellBreakpoint::Expanded, true, 20.0, 3usize),
+        ];
+        for (width, expected_bp, expected_sidebar, expected_gutter, expected_cols) in cases {
+            let layout = LayoutMetrics::from_window(width, 800.0);
+            assert_eq!(layout.breakpoint, expected_bp, "width {width}");
+            assert_eq!(layout.sidebar_visible, expected_sidebar, "width {width}");
+            assert_eq!(layout.horizontal_gutter, expected_gutter, "width {width}");
+            let mut m = GridMetrics::default();
+            m.set_layout_with_compact(
+                width,
+                layout.body_width(),
+                layout.gallery_avail_height(),
+                layout.compact_height,
+            );
+            assert_eq!(m.columns(), expected_cols, "width {width}");
+        }
+
+        // Docking the inspector reduces available gallery width cleanly on wide desktops.
+        let docked = LayoutMetrics::from_window_state(1600.0, 900.0, false, true);
+        assert!(docked.inspector_docked);
+        assert!(
+            docked.gallery_avail_width(false, 0.0, true)
+                < docked.gallery_avail_width(false, 0.0, false)
+        );
+
+        // Compact 720x370: compact height (<480), accurate gallery height, >=1 full tile row.
+        let compact = LayoutMetrics::from_window(720.0, 370.0);
+        assert_eq!(compact.breakpoint, ShellBreakpoint::Compact);
+        assert!(compact.compact_height);
+        assert!(!compact.sidebar_visible);
+        let mut m = GridMetrics::default();
+        m.set_layout_with_compact(
+            720.0,
+            compact.body_width(),
+            compact.gallery_avail_height(),
+            compact.compact_height,
+        );
+        assert_eq!(m.columns(), 2);
+        assert!(m.viewport_height >= m.tile_height());
+        assert!(m.tile_height() >= TILE_CARD_H);
     }
 
     #[test]
     fn visible_row_and_item_ranges_include_overscan_only() {
-        let m = GridMetrics {
+        let mut m = GridMetrics {
             window_width: 1280.0,
-            viewport_width: Some(1200.0),
-            viewport_height: 450.0,
+            viewport_width: Some(1240.0),
+            viewport_height: 420.0,
             scroll_y: 0.0,
+            ..GridMetrics::default()
         };
-        assert_eq!(m.columns(), 4);
-        // Row height = 212 + 12 = 224. Viewport 450 covers rows 0..=2 + overscan 1 => 0..=3.
-        assert_eq!(m.visible_row_range(40), (0, 3));
-        assert_eq!(m.visible_item_range(40), 0..16);
-
-        let scrolled = GridMetrics {
-            scroll_y: 1200.0,
-            ..m.clone()
-        };
-        let (first, last) = scrolled.visible_row_range(40);
-        assert!(first > 1);
-        assert!(last < 9);
-        assert_eq!(
-            scrolled.visible_item_range(40),
-            (first * 4)..((last + 1) * 4)
-        );
+        m.set_tile_target_width(280);
+        let cols = m.columns();
+        assert_eq!(cols, 4);
+        let (first, last) = m.visible_row_range(40);
+        assert_eq!(first, 0);
+        assert!(last >= 2);
+        assert_eq!(m.visible_item_range(40), 0..((last + 1) * cols));
     }
 
     #[test]
@@ -449,8 +900,8 @@ mod tests {
             viewport_width: Some(1200.0),
             viewport_height: 500.0,
             scroll_y: 0.0,
+            ..GridMetrics::default()
         };
-        // 40 items @ 4 cols = 10 rows => total height ~ 2244px.
         assert!(!m.is_near_bottom(40, None));
 
         let near = GridMetrics {
@@ -463,12 +914,14 @@ mod tests {
 
     #[test]
     fn move_selection_handles_all_navigation_keys_and_scroll_targets() {
-        let m = GridMetrics {
+        let mut m = GridMetrics {
             window_width: 1280.0,
-            viewport_width: Some(1200.0),
+            viewport_width: Some(1240.0),
             viewport_height: 450.0,
             scroll_y: 0.0,
+            ..GridMetrics::default()
         };
+        m.set_tile_target_width(280);
         assert_eq!(m.columns(), 4);
         assert_eq!(m.move_selection(None, 20, GridKey::Down), Some(0));
         assert_eq!(m.move_selection(None, 20, GridKey::End), Some(19));
@@ -483,11 +936,8 @@ mod tests {
         assert_eq!(m.move_selection(Some(9), 20, GridKey::End), Some(19));
         assert_eq!(m.move_selection(Some(19), 20, GridKey::Home), Some(0));
 
-        // Tile in row 0 is already visible at scroll_y = 0.
         assert_eq!(m.scroll_target_for(2), None);
-        // Tile in row 4 is below viewport_height = 450.
         assert!(m.scroll_target_for(16).is_some());
-        // Tile in row 0 when scrolled down returns 0.0.
         let scrolled = GridMetrics {
             scroll_y: 300.0,
             ..m

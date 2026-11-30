@@ -536,6 +536,43 @@ async fn guest_private_collection_surfaces_upstream_denial_without_revocation_or
 }
 
 #[tokio::test]
+async fn renew_review_collection_warm_page_one_failure_blocks_later_pages() {
+    let provider = FakeProvider::new(
+        |_, _| Ok(vec![summary(1, "Fixtures", true, 2)]),
+        |_, _, _, requested, _| Ok(page(&["old"], requested.unwrap_or(1), 2)),
+    );
+    let down = FakeProvider::new(
+        |_, _| unreachable!(),
+        |_, _, _, _, _| Err(ProviderError::Timeout),
+    );
+    let recovered = FakeProvider::new(
+        |_, _| unreachable!(),
+        |_, _, _, _, _| Ok(page(&["new"], 1, 2)),
+    );
+    let mut session = guest_session();
+    let mut controller = CollectionsController::from_session(&session);
+    let listing = controller.load_user_collections("fixtures").unwrap();
+    controller.apply_list_response(
+        &mut session,
+        fetch_user_collections(&provider, listing).await,
+    );
+    let first = controller.select_user_collection(1).unwrap();
+    controller.apply_items_response(&mut session, fetch_collection_items(&provider, first).await);
+    let refresh = controller.refresh_items_keeping_warm().unwrap();
+    controller.apply_items_response(&mut session, fetch_collection_items(&down, refresh).await);
+    assert_eq!(controller.items()[0].id.as_str(), "old");
+    assert!(controller.request_page(2).is_none());
+    let retry = controller.retry_items().unwrap();
+    assert_eq!(retry.page, 1);
+    controller.apply_items_response(
+        &mut session,
+        fetch_collection_items(&recovered, retry).await,
+    );
+    assert_eq!(controller.items()[0].id.as_str(), "new");
+    assert_eq!(controller.request_next_page().unwrap().page, 2);
+}
+
+#[tokio::test]
 async fn empty_list_empty_collection_pagination_dedup_and_stale_dropping_work() {
     let fail_page_two = Arc::new(Mutex::new(true));
     let provider = {

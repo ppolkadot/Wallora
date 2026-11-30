@@ -574,6 +574,29 @@ async fn seed_is_ignored_outside_random_listings() {
 }
 
 #[tokio::test]
+async fn renew_review_discovery_warm_page_one_failure_blocks_later_pages() {
+    let provider = FakeProvider::new(three_pages);
+    let down = FakeProvider::new(|_, _| Err(ProviderError::Timeout));
+    let mut session = guest_session();
+    let mut controller = DiscoveryController::new(session.scope(), DiscoveryFilters::default());
+    let first = fetch_page(&provider, controller.refresh()).await;
+    controller.apply_response(&mut session, first);
+    let second = fetch_page(&provider, controller.request_next_page().unwrap()).await;
+    controller.apply_response(&mut session, second);
+
+    let failed = fetch_page(&down, controller.refresh_keeping_warm()).await;
+    controller.apply_response(&mut session, failed);
+    assert_eq!(controller.items().len(), 4);
+    assert!(controller.request_page(2).is_none());
+    assert!(controller.request_next_page().is_none());
+    let retry = controller.retry().unwrap();
+    assert_eq!(retry.page, 1);
+    controller.apply_response(&mut session, fetch_page(&provider, retry).await);
+    assert_eq!(controller.items().len(), 2);
+    assert_eq!(controller.request_next_page().unwrap().page, 2);
+}
+
+#[tokio::test]
 async fn failures_surface_and_retry_requests_the_failed_page_again() {
     let fail_page_two = Arc::new(Mutex::new(true));
     let provider = {

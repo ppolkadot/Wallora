@@ -10,6 +10,8 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "Transitive dependency of iced 0.14.0 (rav1e -> paste); no upgrade available" },
     # Transitive dependency of iced 0.14.0 -> cosmic-text -> fontdb -> ttf-parser; unmaintained with no upgrade available.
     { id = "RUSTSEC-2026-0192", reason = "Transitive dependency of iced 0.14.0 (fontdb -> ttf-parser); no upgrade available" },
+    # Transitive dependency of iced 0.14.0 "svg" feature -> resvg -> usvg -> rustybuzz 0.20.1; unmaintained with no patched version.
+    { id = "RUSTSEC-2026-0206", reason = "Transitive dependency of iced 0.14.0 svg feature (resvg/usvg -> rustybuzz); no patched version available" },
 ]
 
 [licenses]

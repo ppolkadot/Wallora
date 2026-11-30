@@ -460,6 +460,85 @@ fn default_cache_cap_bytes() -> u64 {
     DEFAULT_CACHE_CAP_BYTES
 }
 
+pub const MIN_UI_SCALE_PERCENT: u16 = 90;
+pub const MAX_UI_SCALE_PERCENT: u16 = 150;
+pub const DEFAULT_UI_SCALE_PERCENT: u16 = 100;
+pub const MIN_TILE_TARGET_WIDTH_PX: u16 = 220;
+pub const MAX_TILE_TARGET_WIDTH_PX: u16 = 540;
+pub const DEFAULT_TILE_TARGET_WIDTH_PX: u16 = 300;
+
+/// Preferred Windows surface backdrop material for the desktop shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackdropMode {
+    #[default]
+    Acrylic,
+    Mica,
+    Solid,
+}
+
+/// Local UI, layout, and accessibility preferences for the desktop shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPreferences {
+    pub ui_scale_percent: u16,
+    pub tile_target_width_px: u16,
+    pub tile_fit_cover: bool,
+    pub always_show_tile_meta: bool,
+    pub inspector_open: bool,
+    pub backdrop_mode: BackdropMode,
+    pub reduce_motion: Option<bool>,
+    pub macos_traffic_lights: bool,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            ui_scale_percent: DEFAULT_UI_SCALE_PERCENT,
+            tile_target_width_px: DEFAULT_TILE_TARGET_WIDTH_PX,
+            tile_fit_cover: true,
+            always_show_tile_meta: false,
+            inspector_open: false,
+            backdrop_mode: BackdropMode::Acrylic,
+            reduce_motion: None,
+            macos_traffic_lights: true,
+        }
+    }
+}
+
+impl UiPreferences {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            ui_scale_percent: self
+                .ui_scale_percent
+                .clamp(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT),
+            tile_target_width_px: self
+                .tile_target_width_px
+                .clamp(MIN_TILE_TARGET_WIDTH_PX, MAX_TILE_TARGET_WIDTH_PX),
+            tile_fit_cover: self.tile_fit_cover,
+            always_show_tile_meta: self.always_show_tile_meta,
+            inspector_open: self.inspector_open,
+            backdrop_mode: self.backdrop_mode,
+            reduce_motion: self.reduce_motion,
+            macos_traffic_lights: self.macos_traffic_lights,
+        }
+    }
+
+    pub fn ui_scale(&self) -> f32 {
+        f32::from(
+            self.ui_scale_percent
+                .clamp(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT),
+        ) / 100.0
+    }
+
+    pub fn tile_target_width(&self) -> f32 {
+        f32::from(
+            self.tile_target_width_px
+                .clamp(MIN_TILE_TARGET_WIDTH_PX, MAX_TILE_TARGET_WIDTH_PX),
+        )
+    }
+}
+
 /// Local-only application preferences persisted independently of accounts and upstream settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalPreferences {
@@ -467,6 +546,8 @@ pub struct LocalPreferences {
     /// Thumbnail/preview cache cap in bytes; defaults to 2 GB, at most 10 GB.
     #[serde(default = "default_cache_cap_bytes")]
     pub cache_cap_bytes: u64,
+    #[serde(default)]
+    pub ui: UiPreferences,
 }
 
 impl Default for LocalPreferences {
@@ -474,6 +555,7 @@ impl Default for LocalPreferences {
         Self {
             proxy: ProxyConfig::default(),
             cache_cap_bytes: DEFAULT_CACHE_CAP_BYTES,
+            ui: UiPreferences::default(),
         }
     }
 }
@@ -629,12 +711,31 @@ mod tests {
 
     #[test]
     fn local_preferences_default_and_serde_default_use_two_gb_cap() {
-        assert_eq!(
-            LocalPreferences::default().cache_cap_bytes,
-            DEFAULT_CACHE_CAP_BYTES
-        );
+        let def = LocalPreferences::default();
+        assert_eq!(def.cache_cap_bytes, DEFAULT_CACHE_CAP_BYTES);
+        assert_eq!(def.ui, UiPreferences::default());
         let decoded: LocalPreferences = serde_json::from_str(r#"{"proxy":"System"}"#).unwrap();
         assert_eq!(decoded.cache_cap_bytes, DEFAULT_CACHE_CAP_BYTES);
+        assert_eq!(decoded.ui, UiPreferences::default());
+    }
+
+    #[test]
+    fn ui_preferences_sanitized_clamps_scale_and_tile_width() {
+        let raw = UiPreferences {
+            ui_scale_percent: 40,
+            tile_target_width_px: 999,
+            tile_fit_cover: false,
+            always_show_tile_meta: true,
+            inspector_open: true,
+            backdrop_mode: BackdropMode::Mica,
+            reduce_motion: Some(true),
+            macos_traffic_lights: false,
+        };
+        let clean = raw.sanitized();
+        assert_eq!(clean.ui_scale_percent, MIN_UI_SCALE_PERCENT);
+        assert_eq!(clean.tile_target_width_px, MAX_TILE_TARGET_WIDTH_PX);
+        assert!((clean.ui_scale() - 0.90).abs() < f32::EPSILON);
+        assert!((clean.tile_target_width() - 540.0).abs() < f32::EPSILON);
     }
 
     #[test]
