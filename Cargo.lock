@@ -5277,7 +5277,7 @@ dependencies = [
 
 [[package]]
 name = "wallora-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "iced",
  "image",
@@ -5293,7 +5293,7 @@ dependencies = [
 
 [[package]]
 name = "wallora-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "dotenvy",
@@ -5317,7 +5317,7 @@ dependencies = [
 
 [[package]]
 name = "wallora-windows"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "keyring",
  "raw-window-handle",

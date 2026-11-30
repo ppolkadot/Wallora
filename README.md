@@ -4,7 +4,7 @@
 
 Wallora is an independent, open-source desktop client written in Rust. It is **not affiliated with, endorsed by, or sponsored by Wallhaven**. "Wallhaven" and `wallhaven.cc` belong to their respective owners. Wallora uses only the public, documented Wallhaven API and follows its published rate limit.
 
-## Status: pre-release (0.1.0 beta)
+## Status: pre-release (0.1.1 beta)
 
 Wallora is under active development and is **pre-release**. The native shell, the Wallhaven API client, account sign-in, the guarded image pipeline and scoped cache, the discovery/search gallery, wallpaper details and original downloads, read-only collections, and profiles/tags are built. The v1.0 release gate (manual parity walkthrough, installer checks, signing) and Windows 10 verification are still open.
 
