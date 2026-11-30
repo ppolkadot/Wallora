@@ -48,9 +48,9 @@ No telemetry. Your API key lives only in Windows Credential Manager. The full li
 
 - [Architecture](docs/architecture.md)
 - [Implementation plan (v2)](docs/2026-11-18-wallora-plan-v2.md) · [original requirements](docs/2026-11-17-wallhaven-desktop.md)
-- [Implementation status](docs/implementation-status.md) · [Release gate evidence](docs/release-gate-evidence.md) · [v1.0 readiness plan](docs/superpowers/plans/2026-11-25-wallora-v1-release-readiness.md)
+- [Implementation status](docs/implementation-status.md) · [Release gate evidence](docs/release-gate-evidence.md)
 - [Scope decisions](docs/decisions.md) · [API capabilities](docs/api-capabilities.md) · [Parity matrix](docs/parity-matrix.md)
-- [Privacy](docs/privacy.md) · [Third-party licences](THIRD_PARTY.md) · [Archive](docs/archive/README.md)
+- [Privacy](docs/privacy.md) · [Third-party licences](THIRD_PARTY.md)
 
 ## Licence
 

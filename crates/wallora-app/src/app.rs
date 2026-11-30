@@ -12407,21 +12407,6 @@ mod tests {
     }
 
     #[test]
-    fn renew_review_spec_describes_implemented_tahoe_shell() {
-        let spec = include_str!("../../../docs/superpowers/specs/2026-11-26-wallora-ui-renew.md")
-            .to_ascii_lowercase();
-        for feature in [
-            "traffic lights",
-            "aurora shader",
-            "spotlight",
-            "live inspector",
-        ] {
-            assert!(spec.contains(feature), "UI Renew spec omits {feature}");
-        }
-        assert!(!spec.contains("keep the existing windows frame"));
-    }
-
-    #[test]
     fn renew_review_live_scale_reflows_shell_and_keyboard_grid() {
         let paths = TestPaths::new();
         let mut app = test_app(&paths);

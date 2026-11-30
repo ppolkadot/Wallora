@@ -1,7 +1,5 @@
 # Wallhaven Desktop Client Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Deliver a faithful native Windows client for Wallhaven before introducing desktop-exclusive customization.
 
 **Architecture:** A Rust GUI consumes a provider abstraction backed by the official Wallhaven API and explicitly supported web endpoints. Separate modules handle session credentials, disk cache, downloads, and Windows integration; no independent wallpaper mirror or hosted backend is required.

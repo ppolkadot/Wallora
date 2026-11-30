@@ -2,3 +2,27 @@
 .environment
 /env
 /target
+
+# AI assistant and agent tooling
+.claude/
+.codex/
+.cursor/
+.gemini/
+.windsurf/
+.aider*
+.continue/
+.t3/
+.ai-memory/
+.impeccable/
+.cursorrules
+.windsurfrules
+.clinerules
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+GEMINI.md
+.github/copilot-instructions.md
+
+# AI-generated plans, specs, briefs, and review logs
+/docs/superpowers/
+/docs/archive/
