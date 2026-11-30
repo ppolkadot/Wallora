@@ -6433,7 +6433,10 @@ mod tests {
         let creds = Arc::new(InMemoryCredentialStore::new());
         let session = SessionManager::restore(storage, creds.clone());
         let client = Arc::new(WallhavenClient::new(creds).expect("client"));
-        let (app, _) = WalloraApp::from_runtime(paths.0.clone(), session, client, None);
+        let (mut app, _) = WalloraApp::from_runtime(paths.0.clone(), session, client, None);
+        // Pin the OS motion preference so tests do not depend on the host
+        // (CI runners report client-area animations as disabled).
+        app.system_reduced_motion = false;
         app
     }
 
@@ -6449,7 +6452,9 @@ mod tests {
         let session =
             SessionManager::restore_with_cache(storage, creds.clone(), Arc::new(cache.clone()));
         let client = Arc::new(WallhavenClient::new(creds).expect("client"));
-        let (app, _) = WalloraApp::from_runtime(paths.0.clone(), session, client, Some(cache));
+        let (mut app, _) = WalloraApp::from_runtime(paths.0.clone(), session, client, Some(cache));
+        // Pin the OS motion preference so tests do not depend on the host.
+        app.system_reduced_motion = false;
         app
     }
 
