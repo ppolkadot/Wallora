@@ -85,16 +85,53 @@
         <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' DiskPrompt='CD-ROM #1'/>
         <Property Id='DiskPrompt' Value='Wallora Installation'/>
 
-        <!-- Public properties controllable via UI checkboxes or msiexec cmdline -->
-        <Property Id='INSTALLSTARTMENUSHORTCUT' Value='1' Secure='yes'/>
-        <Property Id='INSTALLDESKTOPSHORTCUT' Value='1' Secure='yes'/>
+        <!-- Public properties controllable via UI checkboxes or msiexec cmdline.
+             Shortcut properties have no default row in Property table so cmdline values
+             can be distinguished from unset (which restores saved choice or fresh default). -->
+        <Property Id='INSTALLSTARTMENUSHORTCUT' Secure='yes'/>
+        <Property Id='INSTALLDESKTOPSHORTCUT' Secure='yes'/>
         <Property Id='LAUNCHWALLORA' Value='1' Secure='yes'/>
         <Property Id='WalloraInstallMode' Value='Install'/>
+        <Property Id='WIXUI_INSTALLDIR' Value='APPLICATIONFOLDER'/>
+        <Property Id='_BrowseProperty' Value='APPLICATIONFOLDER'/>
+        <Property Id='STARTMENUSHORTCUT_PREF' Value='0' Secure='yes'/>
+        <Property Id='DESKTOPSHORTCUT_PREF' Value='0' Secure='yes'/>
 
-        <!-- Normalize =0 / =no / =false cmdline values to null so UI checkboxes start unchecked -->
-        <CustomAction Id='ClearStartMenuShortcut' Property='INSTALLSTARTMENUSHORTCUT' Value='{}'/>
-        <CustomAction Id='ClearDesktopShortcut' Property='INSTALLDESKTOPSHORTCUT' Value='{}'/>
-        <CustomAction Id='ClearLaunchWallora' Property='LAUNCHWALLORA' Value='{}'/>
+        <!-- Remembered shortcut choices in HKCU:
+             - *Enabled values (0 or 1) are persisted by this installer
+             - StartMenuShortcut / DesktopShortcut (=1 only when installed) preserve v0.1.1-beta.3 choices on upgrade -->
+        <Property Id='WALLORA_SAVED_STARTMENU_PREF' Secure='yes'>
+            <RegistrySearch Id='SearchStartMenuPref' Root='HKCU' Key='Software\ppolkadot\Wallora' Name='StartMenuShortcutEnabled' Type='raw'/>
+        </Property>
+        <Property Id='WALLORA_SAVED_DESKTOP_PREF' Secure='yes'>
+            <RegistrySearch Id='SearchDesktopPref' Root='HKCU' Key='Software\ppolkadot\Wallora' Name='DesktopShortcutEnabled' Type='raw'/>
+        </Property>
+        <Property Id='WALLORA_SAVED_STARTMENU_KEY' Secure='yes'>
+            <RegistrySearch Id='SearchStartMenuKey' Root='HKCU' Key='Software\ppolkadot\Wallora' Name='StartMenuShortcut' Type='raw'/>
+        </Property>
+        <Property Id='WALLORA_SAVED_DESKTOP_KEY' Secure='yes'>
+            <RegistrySearch Id='SearchDesktopKey' Root='HKCU' Key='Software\ppolkadot\Wallora' Name='DesktopShortcut' Type='raw'/>
+        </Property>
+
+        <!-- Resolve shortcut defaults/remembered choices once (UI or silent execute), keeping cmdline overrides intact -->
+        <CustomAction Id='DefaultStartMenuShortcut' Property='INSTALLSTARTMENUSHORTCUT' Value='1' Execute='firstSequence'/>
+        <CustomAction Id='RestoreStartMenuShortcutFromPref' Property='INSTALLSTARTMENUSHORTCUT' Value='1' Execute='firstSequence'/>
+        <CustomAction Id='RestoreStartMenuShortcutFromKey' Property='INSTALLSTARTMENUSHORTCUT' Value='1' Execute='firstSequence'/>
+        <CustomAction Id='ClearStartMenuShortcut' Property='INSTALLSTARTMENUSHORTCUT' Value='{}' Execute='firstSequence'/>
+
+        <CustomAction Id='DefaultDesktopShortcut' Property='INSTALLDESKTOPSHORTCUT' Value='1' Execute='firstSequence'/>
+        <CustomAction Id='RestoreDesktopShortcutFromPref' Property='INSTALLDESKTOPSHORTCUT' Value='1' Execute='firstSequence'/>
+        <CustomAction Id='RestoreDesktopShortcutFromKey' Property='INSTALLDESKTOPSHORTCUT' Value='1' Execute='firstSequence'/>
+        <CustomAction Id='ClearDesktopShortcut' Property='INSTALLDESKTOPSHORTCUT' Value='{}' Execute='firstSequence'/>
+
+        <CustomAction Id='ClearLaunchWallora' Property='LAUNCHWALLORA' Value='{}' Execute='firstSequence'/>
+
+        <!-- Sync persisted HKCU preference values from final UI/cmdline shortcut state -->
+        <CustomAction Id='SetStartMenuPrefOn' Property='STARTMENUSHORTCUT_PREF' Value='1'/>
+        <CustomAction Id='SetDesktopPrefOn' Property='DESKTOPSHORTCUT_PREF' Value='1'/>
+
+        <!-- Validate selected install path is on a local fixed drive -->
+        <CustomActionRef Id='WixUIValidatePath'/>
 
         <!-- Launch installed application from Finish dialog -->
         <CustomAction Id='LaunchApplication' FileKey='exe0' ExeCommand='' Return='asyncNoWait'/>
@@ -114,6 +151,19 @@
                             Source='THIRD_PARTY.md'
                             KeyPath='yes'/>
                     </Component>
+                    <Component Id='ShortcutPreferences' Guid='C904F1E6-6D3A-4180-BC5F-3E709D0F4123'>
+                        <RegistryValue Root='HKCU'
+                            Key='Software\ppolkadot\Wallora'
+                            Name='StartMenuShortcutEnabled'
+                            Type='integer'
+                            Value='[STARTMENUSHORTCUT_PREF]'
+                            KeyPath='yes'/>
+                        <RegistryValue Root='HKCU'
+                            Key='Software\ppolkadot\Wallora'
+                            Name='DesktopShortcutEnabled'
+                            Type='integer'
+                            Value='[DESKTOPSHORTCUT_PREF]'/>
+                    </Component>
 
                     <Directory Id='Bin' Name='bin'>
                         <Component Id='binary0' Guid='*'>
@@ -130,7 +180,7 @@
 
             <Directory Id='ProgramMenuFolder'>
                 <Directory Id='ApplicationProgramsFolder' Name='Wallora'>
-                    <Component Id='StartMenuShortcut' Guid='A7E2D9C4-4B18-4F6E-9A3D-1C5E7B8D2F01'>
+                    <Component Id='StartMenuShortcut' Guid='A7E2D9C4-4B18-4F6E-9A3D-1C5E7B8D2F01' Transitive='yes'>
                         <Condition>INSTALLSTARTMENUSHORTCUT = "1"</Condition>
                         <Shortcut Id='ApplicationStartMenuShortcut'
                             Name='Wallora'
@@ -152,7 +202,7 @@
             </Directory>
 
             <Directory Id='DesktopFolder' Name='Desktop'>
-                <Component Id='DesktopShortcut' Guid='B8F3E0D5-5C29-407F-AB4E-2D6F8C9E3012'>
+                <Component Id='DesktopShortcut' Guid='B8F3E0D5-5C29-407F-AB4E-2D6F8C9E3012' Transitive='yes'>
                     <Condition>INSTALLDESKTOPSHORTCUT = "1"</Condition>
                     <Shortcut Id='ApplicationDesktopShortcut'
                         Name='Wallora'
@@ -181,6 +231,7 @@
             Absent='disallow'>
             <ComponentRef Id='License'/>
             <ComponentRef Id='ThirdPartyNotices'/>
+            <ComponentRef Id='ShortcutPreferences'/>
             <ComponentRef Id='binary0'/>
             <ComponentRef Id='StartMenuShortcut'/>
             <ComponentRef Id='DesktopShortcut'/>
@@ -201,6 +252,7 @@
 
             <Property Id='DefaultUIFont' Value='Wallora_Font_Normal'/>
             <Property Id='ErrorDialog' Value='WalloraErrorDlg'/>
+            <UIText Id='NewFolder'>New Folder</UIText>
 
             <TextStyle Id='Wallora_Font_Normal' FaceName='Segoe UI' Size='9' Red='245' Green='245' Blue='247'/>
             <TextStyle Id='Wallora_Font_Secondary' FaceName='Segoe UI' Size='9' Red='178' Green='178' Blue='190'/>
@@ -213,9 +265,9 @@
             <!-- WalloraPrepareDlg: shown immediately while Installer initializes -->
             <Dialog Id='WalloraPrepareDlg' Width='370' Height='270' Title='[ProductName] Setup' Modeless='yes'>
                 <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='270' Text='DialogPageBmp' Disabled='yes' TabSkip='yes'/>
-                <Control Id='Title' Type='Text' X='20' Y='10' Width='290' Height='16' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Preparing Setup'/>
-                <Control Id='Subtitle' Type='Text' X='20' Y='27' Width='290' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Please wait while [ProductName] Setup initializes...'/>
-                <Control Id='ActionText' Type='Text' X='24' Y='112' Width='322' Height='16' Transparent='yes' NoPrefix='yes'>
+                <Control Id='Title' Type='Text' X='20' Y='10' Width='290' Height='18' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Preparing Setup'/>
+                <Control Id='Subtitle' Type='Text' X='20' Y='28' Width='295' Height='15' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Please wait while [ProductName] Setup initializes...'/>
+                <Control Id='ActionText' Type='Text' X='24' Y='112' Width='322' Height='18' Transparent='yes' NoPrefix='yes'>
                     <Subscribe Event='ActionText' Attribute='Text'/>
                 </Control>
                 <Control Id='Cancel' Type='PushButton' X='300' Y='243' Width='56' Height='17' Cancel='yes' Text='Cancel'>
@@ -226,11 +278,11 @@
             <!-- WalloraWelcomeDlg -->
             <Dialog Id='WalloraWelcomeDlg' Width='370' Height='270' Title='[ProductName] Setup'>
                 <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='270' Text='DialogWelcomeBmp' Disabled='yes' TabSkip='yes'/>
-                <Control Id='Title' Type='Text' X='152' Y='36' Width='200' Height='24' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Hero}[ProductName]'/>
-                <Control Id='VersionLabel' Type='Text' X='152' Y='60' Width='200' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Accent}Version [ProductVersion]'/>
-                <Control Id='Description' Type='Text' X='152' Y='86' Width='200' Height='42' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Setup will install [ProductName], an unofficial native Wallhaven client for Windows, on your computer.'/>
-                <Control Id='LicenseSummary' Type='Text' X='152' Y='142' Width='200' Height='26' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Muted}Licensed under the MIT License (Copyright (c) 2026 ppolkadot).'/>
-                <Control Id='ViewLicense' Type='PushButton' X='152' Y='174' Width='74' Height='17' Text='View License'>
+                <Control Id='Title' Type='Text' X='152' Y='36' Width='200' Height='26' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Hero}[ProductName]'/>
+                <Control Id='VersionLabel' Type='Text' X='152' Y='64' Width='200' Height='15' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Accent}Version [ProductVersion]'/>
+                <Control Id='Description' Type='Text' X='152' Y='88' Width='200' Height='44' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Setup will install [ProductName], an unofficial native Wallhaven client for Windows, on your computer.'/>
+                <Control Id='LicenseSummary' Type='Text' X='152' Y='142' Width='200' Height='28' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Muted}Licensed under the MIT License (Copyright (c) 2026 ppolkadot).'/>
+                <Control Id='ViewLicense' Type='PushButton' X='152' Y='176' Width='78' Height='18' Text='View License'>
                     <Publish Event='SpawnDialog' Value='WalloraLicenseDlg'>1</Publish>
                 </Control>
                 <Control Id='Next' Type='PushButton' X='236' Y='243' Width='56' Height='17' Default='yes' Text='&amp;Next'>
@@ -244,9 +296,9 @@
             <!-- WalloraLicenseDlg: modal license viewer preserving full License.rtf legal text -->
             <Dialog Id='WalloraLicenseDlg' Width='370' Height='270' Title='[ProductName] License Agreement'>
                 <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='270' Text='DialogPageBmp' Disabled='yes' TabSkip='yes'/>
-                <Control Id='Title' Type='Text' X='20' Y='10' Width='290' Height='16' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}License Agreement'/>
-                <Control Id='Subtitle' Type='Text' X='20' Y='27' Width='290' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}MIT License - [ProductName] [ProductVersion]'/>
-                <Control Id='LicenseText' Type='ScrollableText' X='24' Y='64' Width='322' Height='158' Sunken='yes' TabSkip='no'>
+                <Control Id='Title' Type='Text' X='20' Y='10' Width='290' Height='18' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}License Agreement'/>
+                <Control Id='Subtitle' Type='Text' X='20' Y='28' Width='295' Height='15' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}MIT License - [ProductName] [ProductVersion]'/>
+                <Control Id='LicenseText' Type='ScrollableText' X='24' Y='62' Width='322' Height='160' Sunken='yes' TabSkip='no'>
                     <Text SourceFile='crates\wallora-app\wix\License.rtf'/>
                 </Control>
                 <Control Id='Close' Type='PushButton' X='300' Y='243' Width='56' Height='17' Default='yes' Cancel='yes' Text='Close'>
@@ -254,41 +306,94 @@
                 </Control>
             </Dialog>
 
-            <!-- WalloraOptionsDlg: shortcut checkboxes + install destination -->
+            <!-- WalloraOptionsDlg: shortcut checkboxes + install destination.
+                 Note on checkbox labels: in WiX v3 / msi.dll, CheckBox and PushButton reject
+                 Transparent='yes' and paint an opaque COLOR_BTNFACE rectangle (#F0F0F0 in Light Mode),
+                 while Text cannot publish ControlEvents; keeping 11x11 CheckBox + Transparent Text
+                 preserves light-on-dark readability across Windows themes and Tab/Space focus. -->
             <Dialog Id='WalloraOptionsDlg' Width='370' Height='270' Title='[ProductName] Setup'>
                 <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='270' Text='DialogPageBmp' Disabled='yes' TabSkip='yes'/>
-                <Control Id='Title' Type='Text' X='20' Y='10' Width='290' Height='16' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Installation Options'/>
-                <Control Id='Subtitle' Type='Text' X='20' Y='27' Width='290' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Choose shortcuts and review the destination folder.'/>
+                <Control Id='Title' Type='Text' X='20' Y='10' Width='290' Height='18' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Installation Options'/>
+                <Control Id='Subtitle' Type='Text' X='20' Y='28' Width='295' Height='15' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Choose shortcuts and destination folder.'/>
 
-                <Control Id='ShortcutsHeading' Type='Text' X='24' Y='68' Width='322' Height='15' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Bold}Shortcuts'/>
+                <Control Id='ShortcutsHeading' Type='Text' X='24' Y='64' Width='322' Height='16' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Bold}Shortcuts'/>
 
-                <Control Id='StartMenuCheckBox' Type='CheckBox' X='24' Y='89' Width='11' Height='11' Property='INSTALLSTARTMENUSHORTCUT' CheckBoxValue='1'/>
-                <Control Id='StartMenuLabel' Type='Text' X='42' Y='89' Width='304' Height='13' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Normal}Start menu shortcut'/>
-                <Control Id='StartMenuHint' Type='Text' X='42' Y='103' Width='304' Height='12' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Muted}Adds [ProductName] to your Windows Start menu.'/>
+                <Control Id='StartMenuCheckBox' Type='CheckBox' X='24' Y='85' Width='11' Height='11' Property='INSTALLSTARTMENUSHORTCUT' CheckBoxValue='1'/>
+                <Control Id='StartMenuLabel' Type='Text' X='42' Y='84' Width='304' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Normal}Start menu shortcut'/>
+                <Control Id='StartMenuHint' Type='Text' X='42' Y='99' Width='304' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Muted}Adds [ProductName] to your Windows Start menu.'/>
 
-                <Control Id='DesktopCheckBox' Type='CheckBox' X='24' Y='124' Width='11' Height='11' Property='INSTALLDESKTOPSHORTCUT' CheckBoxValue='1'/>
-                <Control Id='DesktopLabel' Type='Text' X='42' Y='124' Width='304' Height='13' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Normal}Desktop shortcut'/>
-                <Control Id='DesktopHint' Type='Text' X='42' Y='138' Width='304' Height='12' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Muted}Places a quick-launch icon on your Desktop.'/>
+                <Control Id='DesktopCheckBox' Type='CheckBox' X='24' Y='120' Width='11' Height='11' Property='INSTALLDESKTOPSHORTCUT' CheckBoxValue='1'/>
+                <Control Id='DesktopLabel' Type='Text' X='42' Y='119' Width='304' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Normal}Desktop shortcut'/>
+                <Control Id='DesktopHint' Type='Text' X='42' Y='134' Width='304' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Muted}Places a quick-launch icon on your Desktop.'/>
 
-                <Control Id='LocationHeading' Type='Text' X='24' Y='168' Width='322' Height='15' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Bold}Install location'/>
-                <Control Id='LocationPath' Type='Text' X='24' Y='186' Width='322' Height='28' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}[APPLICATIONFOLDER]'/>
+                <Control Id='LocationHeading' Type='Text' X='24' Y='162' Width='322' Height='16' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Bold}Install location'/>
+                <Control Id='LocationPath' Type='Text' X='24' Y='181' Width='254' Height='38' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}[APPLICATIONFOLDER]'/>
+                <Control Id='ChangeFolder' Type='PushButton' X='286' Y='180' Width='60' Height='18' Text='&amp;Change...'>
+                    <Publish Property='_BrowseProperty' Value='APPLICATIONFOLDER' Order='1'>1</Publish>
+                    <Publish Event='NewDialog' Value='WalloraBrowseDlg' Order='2'>1</Publish>
+                </Control>
 
                 <Control Id='Back' Type='PushButton' X='172' Y='243' Width='56' Height='17' Text='&amp;Back'>
                     <Publish Event='NewDialog' Value='WalloraWelcomeDlg'>1</Publish>
                 </Control>
                 <Control Id='Install' Type='PushButton' X='236' Y='243' Width='56' Height='17' Default='yes' Text='&amp;Install'>
-                    <Publish Event='EndDialog' Value='Return'>1</Publish>
+                    <Publish Event='DoAction' Value='WixUIValidatePath' Order='1'>1</Publish>
+                    <Publish Event='SpawnDialog' Value='WalloraInvalidDirDlg' Order='2'>WIXUI_INSTALLDIR_VALID &lt;&gt; "1"</Publish>
+                    <Publish Event='EndDialog' Value='Return' Order='3'>WIXUI_INSTALLDIR_VALID = "1"</Publish>
                 </Control>
                 <Control Id='Cancel' Type='PushButton' X='300' Y='243' Width='56' Height='17' Cancel='yes' Text='Cancel'>
                     <Publish Event='SpawnDialog' Value='WalloraCancelDlg'>1</Publish>
                 </Control>
             </Dialog>
 
+            <!-- WalloraBrowseDlg: custom dark folder picker without SelectionTree -->
+            <Dialog Id='WalloraBrowseDlg' Width='370' Height='270' Title='[ProductName] Setup'>
+                <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='270' Text='DialogPageBmp' Disabled='yes' TabSkip='yes'/>
+                <Control Id='Title' Type='Text' X='20' Y='10' Width='290' Height='18' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Change Destination Folder'/>
+                <Control Id='Subtitle' Type='Text' X='20' Y='28' Width='295' Height='15' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Choose where [ProductName] will be installed.'/>
+
+                <Control Id='ComboLabel' Type='Text' X='24' Y='64' Width='48' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Normal}Look in:'/>
+                <Control Id='DirectoryCombo' Type='DirectoryCombo' X='74' Y='62' Width='172' Height='80' Property='_BrowseProperty' Indirect='yes' Fixed='yes' Remote='yes'>
+                    <Subscribe Event='IgnoreChange' Attribute='IgnoreChange'/>
+                </Control>
+                <Control Id='UpBtn' Type='PushButton' X='252' Y='62' Width='40' Height='17' Text='&amp;Up' ToolTip='Up one level'>
+                    <Publish Event='DirectoryListUp' Value='0'>1</Publish>
+                </Control>
+                <Control Id='NewFolderBtn' Type='PushButton' X='296' Y='62' Width='50' Height='17' Text='&amp;New' ToolTip='Create new folder'>
+                    <Publish Event='DirectoryListNew' Value='0'>1</Publish>
+                </Control>
+
+                <Control Id='DirectoryList' Type='DirectoryList' X='24' Y='86' Width='322' Height='102' Property='_BrowseProperty' Indirect='yes' Sunken='yes'/>
+
+                <Control Id='PathLabel' Type='Text' X='24' Y='194' Width='322' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Bold}Folder path'/>
+                <Control Id='PathEdit' Type='PathEdit' X='24' Y='209' Width='322' Height='18' Property='_BrowseProperty' Indirect='yes'/>
+
+                <Control Id='OK' Type='PushButton' X='236' Y='243' Width='56' Height='17' Default='yes' Text='OK'>
+                    <Publish Event='SetTargetPath' Value='[_BrowseProperty]' Order='1'>1</Publish>
+                    <Publish Event='DoAction' Value='WixUIValidatePath' Order='2'>1</Publish>
+                    <Publish Event='SpawnDialog' Value='WalloraInvalidDirDlg' Order='3'>WIXUI_INSTALLDIR_VALID &lt;&gt; "1"</Publish>
+                    <Publish Event='NewDialog' Value='WalloraOptionsDlg' Order='4'>WIXUI_INSTALLDIR_VALID = "1"</Publish>
+                </Control>
+                <Control Id='Cancel' Type='PushButton' X='300' Y='243' Width='56' Height='17' Cancel='yes' Text='Cancel'>
+                    <Publish Event='Reset' Value='0' Order='1'>1</Publish>
+                    <Publish Event='NewDialog' Value='WalloraOptionsDlg' Order='2'>1</Publish>
+                </Control>
+            </Dialog>
+
+            <!-- WalloraInvalidDirDlg: dark modal for invalid/non-local destination paths -->
+            <Dialog Id='WalloraInvalidDirDlg' Width='260' Height='96' Title='[ProductName] Setup'>
+                <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='260' Height='96' Text='DialogModalBmp' Disabled='yes' TabSkip='yes'/>
+                <Control Id='Text' Type='Text' X='20' Y='16' Width='220' Height='38' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Normal}Installation directory must be on a local hard drive.'/>
+                <Control Id='OK' Type='PushButton' X='192' Y='66' Width='54' Height='17' Default='yes' Cancel='yes' Text='OK'>
+                    <Publish Event='EndDialog' Value='Return'>1</Publish>
+                </Control>
+            </Dialog>
+
             <!-- WalloraMaintenanceDlg: shown when product is already installed -->
             <Dialog Id='WalloraMaintenanceDlg' Width='370' Height='270' Title='[ProductName] Setup'>
                 <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='270' Text='DialogPageBmp' Disabled='yes' TabSkip='yes'/>
-                <Control Id='Title' Type='Text' X='20' Y='10' Width='290' Height='16' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Manage [ProductName]'/>
-                <Control Id='Subtitle' Type='Text' X='20' Y='27' Width='290' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Repair or remove your existing [ProductName] installation.'/>
+                <Control Id='Title' Type='Text' X='20' Y='10' Width='290' Height='18' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Manage [ProductName]'/>
+                <Control Id='Subtitle' Type='Text' X='20' Y='28' Width='295' Height='15' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Repair or remove your existing [ProductName] installation.'/>
 
                 <Control Id='RepairButton' Type='PushButton' X='24' Y='80' Width='88' Height='20' Text='&amp;Repair'>
                     <Publish Property='WalloraInstallMode' Value='Repair'>1</Publish>
@@ -296,14 +401,14 @@
                     <Publish Event='Reinstall' Value='All'>1</Publish>
                     <Publish Event='EndDialog' Value='Return'>1</Publish>
                 </Control>
-                <Control Id='RepairDesc' Type='Text' X='124' Y='82' Width='222' Height='24' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Reinstalls missing or damaged [ProductName] files and shortcuts.'/>
+                <Control Id='RepairDesc' Type='Text' X='124' Y='81' Width='222' Height='28' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Reinstalls missing or damaged [ProductName] files and shortcuts.'/>
 
-                <Control Id='RemoveButton' Type='PushButton' X='24' Y='122' Width='88' Height='20' Text='&amp;Remove'>
+                <Control Id='RemoveButton' Type='PushButton' X='24' Y='124' Width='88' Height='20' Text='&amp;Remove'>
                     <Publish Property='WalloraInstallMode' Value='Remove'>1</Publish>
                     <Publish Event='Remove' Value='All'>1</Publish>
                     <Publish Event='EndDialog' Value='Return'>1</Publish>
                 </Control>
-                <Control Id='RemoveDesc' Type='Text' X='124' Y='124' Width='222' Height='24' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Uninstalls [ProductName] and its shortcuts from this computer.'/>
+                <Control Id='RemoveDesc' Type='Text' X='124' Y='125' Width='222' Height='28' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Uninstalls [ProductName] and its shortcuts from this computer.'/>
 
                 <Control Id='Cancel' Type='PushButton' X='300' Y='243' Width='56' Height='17' Default='yes' Cancel='yes' Text='Cancel'>
                     <Publish Event='SpawnDialog' Value='WalloraCancelDlg'>1</Publish>
@@ -313,8 +418,8 @@
             <!-- WalloraResumeDlg: shown if a suspended installation is resumed -->
             <Dialog Id='WalloraResumeDlg' Width='370' Height='270' Title='[ProductName] Setup'>
                 <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='270' Text='DialogWelcomeBmp' Disabled='yes' TabSkip='yes'/>
-                <Control Id='Title' Type='Text' X='152' Y='36' Width='200' Height='24' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Hero}Resume Setup'/>
-                <Control Id='Description' Type='Text' X='152' Y='74' Width='200' Height='42' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Setup will complete the interrupted [ProductName] installation on your computer.'/>
+                <Control Id='Title' Type='Text' X='152' Y='36' Width='200' Height='26' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Hero}Resume Setup'/>
+                <Control Id='Description' Type='Text' X='152' Y='74' Width='200' Height='44' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Setup will complete the interrupted [ProductName] installation on your computer.'/>
                 <Control Id='Next' Type='PushButton' X='236' Y='243' Width='56' Height='17' Default='yes' Text='&amp;Install'>
                     <Publish Event='EndDialog' Value='Return'>1</Publish>
                 </Control>
@@ -326,22 +431,22 @@
             <!-- WalloraProgressDlg -->
             <Dialog Id='WalloraProgressDlg' Width='370' Height='270' Title='[ProductName] Setup' Modeless='yes'>
                 <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='270' Text='DialogPageBmp' Disabled='yes' TabSkip='yes'/>
-                <Control Id='TitleInstalling' Type='Text' X='20' Y='10' Width='290' Height='16' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Installing [ProductName]'>
+                <Control Id='TitleInstalling' Type='Text' X='20' Y='10' Width='290' Height='18' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Installing [ProductName]'>
                     <Condition Action='show'>NOT Installed</Condition>
                     <Condition Action='hide'>Installed</Condition>
                 </Control>
-                <Control Id='TitleRepairing' Type='Text' X='20' Y='10' Width='290' Height='16' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Repairing [ProductName]'>
+                <Control Id='TitleRepairing' Type='Text' X='20' Y='10' Width='290' Height='18' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Repairing [ProductName]'>
                     <Condition Action='show'>Installed AND WalloraInstallMode = "Repair"</Condition>
                     <Condition Action='hide'>NOT Installed OR WalloraInstallMode &lt;&gt; "Repair"</Condition>
                 </Control>
-                <Control Id='TitleRemoving' Type='Text' X='20' Y='10' Width='290' Height='16' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Removing [ProductName]'>
+                <Control Id='TitleRemoving' Type='Text' X='20' Y='10' Width='290' Height='18' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Removing [ProductName]'>
                     <Condition Action='show'>Installed AND WalloraInstallMode = "Remove"</Condition>
                     <Condition Action='hide'>NOT Installed OR WalloraInstallMode &lt;&gt; "Remove"</Condition>
                 </Control>
-                <Control Id='Subtitle' Type='Text' X='20' Y='27' Width='290' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Please wait while Setup updates your system.'/>
+                <Control Id='Subtitle' Type='Text' X='20' Y='28' Width='295' Height='15' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}Please wait while Setup updates your system.'/>
 
-                <Control Id='StatusHeading' Type='Text' X='24' Y='94' Width='322' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Muted}Status'/>
-                <Control Id='ActionText' Type='Text' X='24' Y='110' Width='322' Height='16' Transparent='yes' NoPrefix='yes'>
+                <Control Id='StatusHeading' Type='Text' X='24' Y='94' Width='322' Height='15' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Muted}Status'/>
+                <Control Id='ActionText' Type='Text' X='24' Y='111' Width='322' Height='18' Transparent='yes' NoPrefix='yes'>
                     <Subscribe Event='ActionText' Attribute='Text'/>
                 </Control>
                 <Control Id='ProgressBar' Type='ProgressBar' X='24' Y='134' Width='322' Height='12' ProgressBlocks='yes' Text='Progress done'>
@@ -356,12 +461,12 @@
             <!-- WalloraExitDlg (Finish) -->
             <Dialog Id='WalloraExitDlg' Width='370' Height='270' Title='[ProductName] Setup'>
                 <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='270' Text='DialogWelcomeBmp' Disabled='yes' TabSkip='yes'/>
-                <Control Id='Title' Type='Text' X='152' Y='36' Width='200' Height='24' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Hero}Setup Complete'/>
-                <Control Id='DescInstalled' Type='Text' X='152' Y='74' Width='200' Height='34' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}[ProductName] [ProductVersion] has been installed and is ready to use.'>
+                <Control Id='Title' Type='Text' X='152' Y='36' Width='200' Height='26' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Hero}Setup Complete'/>
+                <Control Id='DescInstalled' Type='Text' X='152' Y='74' Width='200' Height='38' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}[ProductName] [ProductVersion] has been installed and is ready to use.'>
                     <Condition Action='show'>WalloraInstallMode &lt;&gt; "Remove"</Condition>
                     <Condition Action='hide'>WalloraInstallMode = "Remove"</Condition>
                 </Control>
-                <Control Id='DescRemoved' Type='Text' X='152' Y='74' Width='200' Height='34' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}[ProductName] has been removed from your computer.'>
+                <Control Id='DescRemoved' Type='Text' X='152' Y='74' Width='200' Height='38' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}[ProductName] has been removed from your computer.'>
                     <Condition Action='show'>WalloraInstallMode = "Remove"</Condition>
                     <Condition Action='hide'>WalloraInstallMode &lt;&gt; "Remove"</Condition>
                 </Control>
@@ -370,7 +475,7 @@
                     <Condition Action='show'>WalloraInstallMode &lt;&gt; "Remove"</Condition>
                     <Condition Action='hide'>WalloraInstallMode = "Remove"</Condition>
                 </Control>
-                <Control Id='LaunchLabel' Type='Text' X='170' Y='124' Width='180' Height='13' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Normal}Launch [ProductName]'>
+                <Control Id='LaunchLabel' Type='Text' X='170' Y='123' Width='180' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Normal}Launch [ProductName]'>
                     <Condition Action='show'>WalloraInstallMode &lt;&gt; "Remove"</Condition>
                     <Condition Action='hide'>WalloraInstallMode = "Remove"</Condition>
                 </Control>
@@ -384,8 +489,8 @@
             <!-- WalloraUserExitDlg -->
             <Dialog Id='WalloraUserExitDlg' Width='370' Height='270' Title='[ProductName] Setup'>
                 <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='270' Text='DialogWelcomeBmp' Disabled='yes' TabSkip='yes'/>
-                <Control Id='Title' Type='Text' X='152' Y='36' Width='200' Height='24' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Hero}Setup Cancelled'/>
-                <Control Id='Description' Type='Text' X='152' Y='74' Width='200' Height='42' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}[ProductName] Setup was cancelled. No changes were made to your system.'/>
+                <Control Id='Title' Type='Text' X='152' Y='36' Width='200' Height='26' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Hero}Setup Cancelled'/>
+                <Control Id='Description' Type='Text' X='152' Y='74' Width='200' Height='44' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}[ProductName] Setup was cancelled. No changes were made to your system.'/>
                 <Control Id='Finish' Type='PushButton' X='300' Y='243' Width='56' Height='17' Default='yes' Cancel='yes' Text='Close'>
                     <Publish Event='EndDialog' Value='Exit'>1</Publish>
                 </Control>
@@ -394,8 +499,8 @@
             <!-- WalloraFatalErrorDlg -->
             <Dialog Id='WalloraFatalErrorDlg' Width='370' Height='270' Title='[ProductName] Setup'>
                 <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='270' Text='DialogWelcomeBmp' Disabled='yes' TabSkip='yes'/>
-                <Control Id='Title' Type='Text' X='152' Y='36' Width='200' Height='24' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Hero}Setup Ended'/>
-                <Control Id='Description' Type='Text' X='152' Y='74' Width='200' Height='48' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}[ProductName] Setup ended prematurely because of an error. Your system has not been modified.'/>
+                <Control Id='Title' Type='Text' X='152' Y='36' Width='200' Height='26' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Hero}Setup Ended'/>
+                <Control Id='Description' Type='Text' X='152' Y='74' Width='200' Height='52' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}[ProductName] Setup ended prematurely because of an error. Your system has not been modified.'/>
                 <Control Id='Finish' Type='PushButton' X='300' Y='243' Width='56' Height='17' Default='yes' Cancel='yes' Text='Close'>
                     <Publish Event='EndDialog' Value='Exit'>1</Publish>
                 </Control>
@@ -404,7 +509,7 @@
             <!-- WalloraCancelDlg -->
             <Dialog Id='WalloraCancelDlg' Width='260' Height='92' Title='[ProductName] Setup'>
                 <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='260' Height='92' Text='DialogModalBmp' Disabled='yes' TabSkip='yes'/>
-                <Control Id='Text' Type='Text' X='20' Y='18' Width='220' Height='30' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Normal}Are you sure you want to cancel [ProductName] Setup?'/>
+                <Control Id='Text' Type='Text' X='20' Y='18' Width='220' Height='34' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Normal}Are you sure you want to cancel [ProductName] Setup?'/>
                 <Control Id='No' Type='PushButton' X='132' Y='62' Width='54' Height='17' Default='yes' Cancel='yes' Text='&amp;No'>
                     <Publish Event='EndDialog' Value='Return'>1</Publish>
                 </Control>
@@ -443,9 +548,9 @@
             <!-- FilesInUse (ICE20 requires the exact Dialog Id 'FilesInUse') -->
             <Dialog Id='FilesInUse' Width='370' Height='270' Title='[ProductName] Setup' KeepModeless='yes'>
                 <Control Id='ZZ_Bitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='270' Text='DialogPageBmp' Disabled='yes' TabSkip='yes'/>
-                <Control Id='Title' Type='Text' X='20' Y='10' Width='290' Height='16' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Files in Use'/>
-                <Control Id='Subtitle' Type='Text' X='20' Y='27' Width='290' Height='14' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}The following applications are using files that need to be updated.'/>
-                <Control Id='List' Type='ListBox' X='24' Y='68' Width='322' Height='148' Property='FileInUseProcess' Sunken='yes' TabSkip='yes'/>
+                <Control Id='Title' Type='Text' X='20' Y='10' Width='290' Height='18' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Title}Files in Use'/>
+                <Control Id='Subtitle' Type='Text' X='20' Y='28' Width='295' Height='15' Transparent='yes' NoPrefix='yes' Text='{&amp;Wallora_Font_Secondary}The following applications are using files that need to be updated.'/>
+                <Control Id='List' Type='ListBox' X='24' Y='66' Width='322' Height='150' Property='FileInUseProcess' Sunken='yes' TabSkip='yes'/>
                 <Control Id='Retry' Type='PushButton' X='172' Y='243' Width='56' Height='17' Default='yes' Text='&amp;Retry'>
                     <Publish Event='EndDialog' Value='Retry'>1</Publish>
                 </Control>
@@ -458,9 +563,17 @@
             </Dialog>
 
             <InstallUISequence>
-                <Custom Action='ClearStartMenuShortcut' After='AppSearch'>INSTALLSTARTMENUSHORTCUT = "0" OR INSTALLSTARTMENUSHORTCUT = "no" OR INSTALLSTARTMENUSHORTCUT = "false"</Custom>
-                <Custom Action='ClearDesktopShortcut' After='AppSearch'>INSTALLDESKTOPSHORTCUT = "0" OR INSTALLDESKTOPSHORTCUT = "no" OR INSTALLDESKTOPSHORTCUT = "false"</Custom>
-                <Custom Action='ClearLaunchWallora' After='AppSearch'>LAUNCHWALLORA = "0" OR LAUNCHWALLORA = "no" OR LAUNCHWALLORA = "false"</Custom>
+                <Custom Action='DefaultStartMenuShortcut' After='AppSearch'>NOT INSTALLSTARTMENUSHORTCUT AND NOT Installed AND NOT WIX_UPGRADE_DETECTED AND WALLORA_SAVED_STARTMENU_PREF &lt;&gt; "#0"</Custom>
+                <Custom Action='RestoreStartMenuShortcutFromPref' After='DefaultStartMenuShortcut'>NOT INSTALLSTARTMENUSHORTCUT AND WALLORA_SAVED_STARTMENU_PREF = "#1"</Custom>
+                <Custom Action='RestoreStartMenuShortcutFromKey' After='RestoreStartMenuShortcutFromPref'>NOT INSTALLSTARTMENUSHORTCUT AND (Installed OR WIX_UPGRADE_DETECTED) AND NOT WALLORA_SAVED_STARTMENU_PREF AND WALLORA_SAVED_STARTMENU_KEY = "#1"</Custom>
+                <Custom Action='ClearStartMenuShortcut' After='RestoreStartMenuShortcutFromKey'>INSTALLSTARTMENUSHORTCUT = "0" OR INSTALLSTARTMENUSHORTCUT = "no" OR INSTALLSTARTMENUSHORTCUT = "false"</Custom>
+
+                <Custom Action='DefaultDesktopShortcut' After='ClearStartMenuShortcut'>NOT INSTALLDESKTOPSHORTCUT AND NOT Installed AND NOT WIX_UPGRADE_DETECTED AND WALLORA_SAVED_DESKTOP_PREF &lt;&gt; "#0"</Custom>
+                <Custom Action='RestoreDesktopShortcutFromPref' After='DefaultDesktopShortcut'>NOT INSTALLDESKTOPSHORTCUT AND WALLORA_SAVED_DESKTOP_PREF = "#1"</Custom>
+                <Custom Action='RestoreDesktopShortcutFromKey' After='RestoreDesktopShortcutFromPref'>NOT INSTALLDESKTOPSHORTCUT AND (Installed OR WIX_UPGRADE_DETECTED) AND NOT WALLORA_SAVED_DESKTOP_PREF AND WALLORA_SAVED_DESKTOP_KEY = "#1"</Custom>
+                <Custom Action='ClearDesktopShortcut' After='RestoreDesktopShortcutFromKey'>INSTALLDESKTOPSHORTCUT = "0" OR INSTALLDESKTOPSHORTCUT = "no" OR INSTALLDESKTOPSHORTCUT = "false"</Custom>
+
+                <Custom Action='ClearLaunchWallora' After='ClearDesktopShortcut'>LAUNCHWALLORA = "0" OR LAUNCHWALLORA = "no" OR LAUNCHWALLORA = "false"</Custom>
 
                 <Show Dialog='WalloraPrepareDlg' Before='CostInitialize'/>
                 <Show Dialog='WalloraWelcomeDlg' After='CostFinalize'>NOT Installed</Show>
@@ -481,8 +594,18 @@
         </UI>
 
         <InstallExecuteSequence>
-            <Custom Action='ClearStartMenuShortcut' After='AppSearch'>INSTALLSTARTMENUSHORTCUT = "0" OR INSTALLSTARTMENUSHORTCUT = "no" OR INSTALLSTARTMENUSHORTCUT = "false"</Custom>
-            <Custom Action='ClearDesktopShortcut' After='AppSearch'>INSTALLDESKTOPSHORTCUT = "0" OR INSTALLDESKTOPSHORTCUT = "no" OR INSTALLDESKTOPSHORTCUT = "false"</Custom>
+            <Custom Action='DefaultStartMenuShortcut' After='AppSearch'>NOT INSTALLSTARTMENUSHORTCUT AND NOT Installed AND NOT WIX_UPGRADE_DETECTED AND WALLORA_SAVED_STARTMENU_PREF &lt;&gt; "#0"</Custom>
+            <Custom Action='RestoreStartMenuShortcutFromPref' After='DefaultStartMenuShortcut'>NOT INSTALLSTARTMENUSHORTCUT AND WALLORA_SAVED_STARTMENU_PREF = "#1"</Custom>
+            <Custom Action='RestoreStartMenuShortcutFromKey' After='RestoreStartMenuShortcutFromPref'>NOT INSTALLSTARTMENUSHORTCUT AND (Installed OR WIX_UPGRADE_DETECTED) AND NOT WALLORA_SAVED_STARTMENU_PREF AND WALLORA_SAVED_STARTMENU_KEY = "#1"</Custom>
+            <Custom Action='ClearStartMenuShortcut' After='RestoreStartMenuShortcutFromKey'>INSTALLSTARTMENUSHORTCUT = "0" OR INSTALLSTARTMENUSHORTCUT = "no" OR INSTALLSTARTMENUSHORTCUT = "false"</Custom>
+
+            <Custom Action='DefaultDesktopShortcut' After='ClearStartMenuShortcut'>NOT INSTALLDESKTOPSHORTCUT AND NOT Installed AND NOT WIX_UPGRADE_DETECTED AND WALLORA_SAVED_DESKTOP_PREF &lt;&gt; "#0"</Custom>
+            <Custom Action='RestoreDesktopShortcutFromPref' After='DefaultDesktopShortcut'>NOT INSTALLDESKTOPSHORTCUT AND WALLORA_SAVED_DESKTOP_PREF = "#1"</Custom>
+            <Custom Action='RestoreDesktopShortcutFromKey' After='RestoreDesktopShortcutFromPref'>NOT INSTALLDESKTOPSHORTCUT AND (Installed OR WIX_UPGRADE_DETECTED) AND NOT WALLORA_SAVED_DESKTOP_PREF AND WALLORA_SAVED_DESKTOP_KEY = "#1"</Custom>
+            <Custom Action='ClearDesktopShortcut' After='RestoreDesktopShortcutFromKey'>INSTALLDESKTOPSHORTCUT = "0" OR INSTALLDESKTOPSHORTCUT = "no" OR INSTALLDESKTOPSHORTCUT = "false"</Custom>
+
+            <Custom Action='SetStartMenuPrefOn' After='CostFinalize'>INSTALLSTARTMENUSHORTCUT = "1"</Custom>
+            <Custom Action='SetDesktopPrefOn' After='SetStartMenuPrefOn'>INSTALLDESKTOPSHORTCUT = "1"</Custom>
         </InstallExecuteSequence>
 
     </Product>
