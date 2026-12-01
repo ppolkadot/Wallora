@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use url::Url;
 
 use crate::domain::Wallpaper;
-use crate::provider::{ImageClass, OriginalImageStream, ProviderError, WallhavenClient};
+use crate::provider::{OriginalImageStream, ProviderError, WallhavenClient};
 use crate::services::cache::CancelToken;
 use crate::services::image_guard::{ImageGuard, ImageGuardError};
 use crate::util::{numbered_collision_name, sanitize_filename, split_sanitized_stem_ext};
@@ -206,7 +206,7 @@ pub enum DownloadError {
     #[error("downloaded size ({actual} bytes) did not match expected size ({expected} bytes)")]
     SizeMismatch { expected: u64, actual: u64 },
     #[error(
-        "decoded dimensions ({}x{}) did not match API metadata ({}x{})",
+        "image header dimensions ({}x{}) did not match API metadata ({}x{})",
         actual.0,
         actual.1,
         expected.0,
@@ -289,7 +289,8 @@ async fn remove_part_best_effort(fs: &Arc<dyn DownloadFs>, part_path: &Path) {
 }
 
 /// Streams full-resolution originals directly to a same-directory `.part` file, verifies
-/// byte-exact length and [`ImageGuard`] preview decode + dimensions, and atomically publishes
+/// byte-exact length plus an [`ImageGuard`] header check (format + dimensions; no pixel decode),
+/// and atomically publishes
 /// without ever clobbering an existing file.
 pub struct OriginalDownloader<F: OriginalFetcher> {
     fetcher: Arc<F>,
@@ -495,23 +496,24 @@ impl<F: OriginalFetcher> OriginalDownloader<F> {
             });
         }
 
+        // Validate the image header only. A full decode under preview budgets used to reject
+        // valid originals above 64 MB or the preview pixel budget *after* the whole transfer.
         let mut cancel_decode = cancel.clone();
-        let decoded = tokio::select! {
+        let header = tokio::select! {
             biased;
             () = cancel_decode.cancelled() => {
                 return Err(DownloadError::Cancelled { part_path: Some(part_path) });
             }
-            res = self.image_guard.decode_file(&part_path, ImageClass::Preview) => res,
+            res = self.image_guard.inspect_original_file(&part_path) => res,
         };
-        let decoded = match decoded {
-            Ok(img) => img,
+        let header = match header {
+            Ok(header) => header,
             Err(err) => {
                 remove_part_best_effort(&self.fs, &part_path).await;
                 return Err(DownloadError::InvalidImage(err));
             }
         };
-        let actual_dimensions = decoded.dimensions();
-        drop(decoded);
+        let actual_dimensions = (header.width, header.height);
 
         if let Some(expected_dims) = request.expected_dimensions
             && actual_dimensions != expected_dims

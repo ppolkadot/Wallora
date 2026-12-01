@@ -2,8 +2,7 @@ use std::fmt;
 
 use iced::mouse;
 use iced::widget::{
-    Float, Space, button, column, container, float, image as iced_image, mouse_area, row, stack,
-    text,
+    Space, button, column, container, image as iced_image, mouse_area, row, stack, text,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Shadow, Vector};
 use wallora_core::domain::{Purity, Thumbs, Wallpaper};
@@ -142,7 +141,8 @@ pub fn view<'a>(props: ThumbnailCardProps<'a>) -> Element<'a, Message> {
                     .font(FONT_SEMIBOLD)
                     .color(palette::ERROR_TEXT),
                 text(message).size(11).color(palette::TEXT_SECONDARY),
-                button(text("Retry").size(12).font(FONT_MEDIUM))
+                // Keyboard users select the tile and press R (see GridKey::RetryThumbnail).
+                button(text("Retry (R)").size(12).font(FONT_MEDIUM))
                     .padding([6, 12])
                     .on_press(Message::RetryThumbnail {
                         kind: props.kind,
@@ -270,6 +270,10 @@ pub fn view<'a>(props: ThumbnailCardProps<'a>) -> Element<'a, Message> {
 
     let selected = props.selected;
     let hovered = props.hovered;
+    // Hover feedback stays inside the tile's own bounds. Lifting the tile into an Iced `Float`
+    // overlay made the base gallery lose the cursor, which swallowed wheel scrolling and let the
+    // enlarged card cover its neighbours. The animated hover progress now drives shadow depth.
+    let lift = ((props.hover_scale.clamp(1.0, 1.06) - 1.0) / 0.035).clamp(0.0, 1.0);
     let border_frame = container(Space::new().width(Length::Fill).height(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
@@ -305,18 +309,29 @@ pub fn view<'a>(props: ThumbnailCardProps<'a>) -> Element<'a, Message> {
                 radius: TILE_RADIUS.into(),
                 ..Default::default()
             },
-            shadow: Shadow {
-                color: Color {
-                    a: if selected || hovered { 0.48 } else { 0.22 },
-                    ..Color::BLACK
-                },
-                offset: Vector::new(0.0, if selected || hovered { 8.0 } else { 4.0 }),
-                blur_radius: if selected || hovered { 20.0 } else { 10.0 },
+            shadow: if selected {
+                Shadow {
+                    color: Color {
+                        a: 0.48,
+                        ..Color::BLACK
+                    },
+                    offset: Vector::new(0.0, 8.0),
+                    blur_radius: 20.0,
+                }
+            } else {
+                Shadow {
+                    color: Color {
+                        a: 0.22 + 0.26 * lift,
+                        ..Color::BLACK
+                    },
+                    offset: Vector::new(0.0, 4.0 + 4.0 * lift),
+                    blur_radius: 10.0 + 10.0 * lift,
+                }
             },
             ..Default::default()
         });
 
-    let interactive = mouse_area(card_shell)
+    mouse_area(card_shell)
         .interaction(mouse::Interaction::Pointer)
         .on_enter(Message::GalleryHoverEnter {
             kind: props.kind,
@@ -333,25 +348,6 @@ pub fn view<'a>(props: ThumbnailCardProps<'a>) -> Element<'a, Message> {
         .on_double_click(Message::GalleryOpenTile {
             kind: props.kind,
             index: props.index,
-        });
-
-    let lift_scale = props.hover_scale.clamp(1.0, 1.06);
-    if lift_scale > 1.001 {
-        Float::new(interactive)
-            .scale(lift_scale)
-            .style(|_| float::Style {
-                shadow: Shadow {
-                    color: Color {
-                        a: 0.58,
-                        ..Color::BLACK
-                    },
-                    offset: Vector::new(0.0, 14.0),
-                    blur_radius: 32.0,
-                },
-                shadow_border_radius: TILE_RADIUS.into(),
-            })
-            .into()
-    } else {
-        interactive.into()
-    }
+        })
+        .into()
 }

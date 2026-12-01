@@ -21,5 +21,10 @@ tracing-subscriber.workspace = true
 wallora-core = { path = "../wallora-core" }
 wallora-windows = { path = "../wallora-windows" }
 
+[dev-dependencies]
+# Already in the graph through iced; used to drive real runtime event dispatch (overlays, hover)
+# in headless UI tests.
+iced_runtime = "=0.14.0"
+
 [build-dependencies]
 winresource.workspace = true

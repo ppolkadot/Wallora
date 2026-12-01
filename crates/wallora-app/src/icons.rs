@@ -32,11 +32,15 @@ pub enum Icon {
     Shield,
     WifiOff,
     Keyboard,
+    TrafficClose,
+    TrafficMinimize,
+    TrafficZoom,
+    TrafficRestore,
 }
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 32] = [
         Self::Sparkles,
         Self::Flame,
         Self::Shuffle,
@@ -65,6 +69,10 @@ impl Icon {
         Self::Shield,
         Self::WifiOff,
         Self::Keyboard,
+        Self::TrafficClose,
+        Self::TrafficMinimize,
+        Self::TrafficZoom,
+        Self::TrafficRestore,
     ];
 
     pub const fn svg_bytes(self) -> &'static [u8] {
@@ -99,6 +107,11 @@ impl Icon {
             Self::Shield => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z"/><polyline points="9.5 12 11.2 13.8 14.8 10.2"/></svg>"##,
             Self::WifiOff => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="3" x2="21" y2="21"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M5 12.5a10 10 0 0 1 5.2-2.6"/><path d="M15.8 10.6A10 10 0 0 1 19 12.5"/><circle cx="12" cy="19.5" r="0.8"/></svg>"##,
             Self::Keyboard => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5.5" width="19" height="13" rx="2.5"/><line x1="6.5" y1="9.5" x2="6.5" y2="9.5"/><line x1="10" y1="9.5" x2="10" y2="9.5"/><line x1="13.5" y1="9.5" x2="13.5" y2="9.5"/><line x1="17" y1="9.5" x2="17" y2="9.5"/><line x1="7" y1="14.5" x2="17" y2="14.5"/></svg>"##,
+            // Heavy-stroke micro glyphs drawn for the 8 px traffic-light dots (original geometry).
+            Self::TrafficClose => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>"##,
+            Self::TrafficMinimize => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="3.8" stroke-linecap="round"><line x1="4.5" y1="12" x2="19.5" y2="12"/></svg>"##,
+            Self::TrafficZoom => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#FFFFFF"><path d="M5 5h10L5 15z"/><path d="M19 19H9l10-10z"/></svg>"##,
+            Self::TrafficRestore => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#FFFFFF"><path d="M11 11H3l8-8z"/><path d="M13 13h8l-8 8z"/></svg>"##,
         }
     }
 }

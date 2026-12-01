@@ -184,6 +184,8 @@ pub enum Message {
     },
     ThumbnailLoaded {
         kind: GalleryKind,
+        /// Request attempt id; must match the tile's in-flight entry to be applied.
+        attempt: u64,
         generation: u64,
         scope: SessionScope,
         id: WallpaperId,
@@ -209,6 +211,20 @@ pub enum Message {
     WindowDragStart,
     WindowDragResize(window::Direction),
     TrafficLightsHover(bool),
+    /// The OS DPI scale factor of the window's monitor.
+    WindowScaleFactor(f32),
+    /// The window closed through any path (custom or native controls).
+    WindowClosed,
+    /// Debounced persist of the live tile width; applied only if `generation` is still latest.
+    PersistTileTargetWidth(u64),
+    /// Explicitly requests the next page of a gallery (footer "Load more").
+    GalleryLoadMore(GalleryKind),
+    /// The bare `I` keyboard shortcut; ignored while an overlay is open.
+    InspectorShortcut,
+    /// Retries the Inspector metadata fetch for the selected wallpaper after a failure.
+    InspectorRetryMetadata,
+    /// The OS window gained (`true`) or lost (`false`) activation; traffic lights grey out.
+    WindowActivated(bool),
     ToggleSidebar,
     ToggleInspector,
     SetTileTargetWidth(u16),
@@ -234,6 +250,8 @@ pub enum Message {
     ToggleWallhavenHub,
     DismissNotice,
     DismissToast,
+    /// The display deadline of toast `id` passed; starts its fade-out if it is still current.
+    ToastExpired(u64),
     AnimationTick(Instant),
     EscapePressed {
         captured: bool,
@@ -492,6 +510,7 @@ impl fmt::Debug for Message {
                 .finish(),
             Self::ThumbnailLoaded {
                 kind,
+                attempt,
                 generation,
                 scope,
                 id,
@@ -499,6 +518,7 @@ impl fmt::Debug for Message {
             } => f
                 .debug_struct("ThumbnailLoaded")
                 .field("kind", kind)
+                .field("attempt", attempt)
                 .field("generation", generation)
                 .field("scope", scope)
                 .field("id", id)
@@ -531,6 +551,20 @@ impl fmt::Debug for Message {
             Self::WindowToggleMaximizeRequested => f.write_str("WindowToggleMaximizeRequested"),
             Self::WindowDragStart => f.write_str("WindowDragStart"),
             Self::WindowDragResize(dir) => f.debug_tuple("WindowDragResize").field(dir).finish(),
+            Self::InspectorRetryMetadata => f.write_str("InspectorRetryMetadata"),
+            Self::InspectorShortcut => f.write_str("InspectorShortcut"),
+            Self::GalleryLoadMore(kind) => f.debug_tuple("GalleryLoadMore").field(kind).finish(),
+            Self::WindowClosed => f.write_str("WindowClosed"),
+            Self::WindowScaleFactor(factor) => {
+                f.debug_tuple("WindowScaleFactor").field(factor).finish()
+            }
+            Self::PersistTileTargetWidth(generation) => f
+                .debug_tuple("PersistTileTargetWidth")
+                .field(generation)
+                .finish(),
+            Self::WindowActivated(active) => {
+                f.debug_tuple("WindowActivated").field(active).finish()
+            }
             Self::TrafficLightsHover(hovered) => {
                 f.debug_tuple("TrafficLightsHover").field(hovered).finish()
             }
@@ -571,6 +605,7 @@ impl fmt::Debug for Message {
             Self::ToggleWallhavenHub => f.write_str("ToggleWallhavenHub"),
             Self::DismissNotice => f.write_str("DismissNotice"),
             Self::DismissToast => f.write_str("DismissToast"),
+            Self::ToastExpired(id) => f.debug_tuple("ToastExpired").field(id).finish(),
             Self::AnimationTick(at) => f.debug_tuple("AnimationTick").field(at).finish(),
             Self::EscapePressed { captured } => f
                 .debug_struct("EscapePressed")

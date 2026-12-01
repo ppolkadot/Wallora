@@ -5280,6 +5280,7 @@ name = "wallora-app"
 version = "0.1.1"
 dependencies = [
  "iced",
+ "iced_runtime",
  "image",
  "rfd",
  "tokio",

@@ -426,3 +426,37 @@ proptest! {
         prop_assert_eq!(decoded.byte_len(), (width as usize) * (height as usize) * 4);
     }
 }
+
+#[tokio::test]
+async fn inspect_original_file_accepts_valid_originals_beyond_preview_budgets() {
+    let dir = std::env::temp_dir().join(format!("wallora-guard-orig-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = ImageGuard::new();
+
+    // Wider than the preview per-side limit: a full preview decode refuses it, but a saved
+    // original only needs a valid header.
+    let wide = dir.join("wide.png");
+    std::fs::write(
+        &wide,
+        encode_rgba_png(PREVIEW_MAX_SIDE + 1, 1, [9, 9, 9, 255]),
+    )
+    .unwrap();
+    assert!(guard.decode_file(&wide, ImageClass::Preview).await.is_err());
+    let header = guard
+        .inspect_original_file(&wide)
+        .await
+        .expect("valid original");
+    assert_eq!((header.width, header.height), (PREVIEW_MAX_SIDE + 1, 1));
+
+    // Non-images and empty files are still rejected.
+    let junk = dir.join("junk.png");
+    std::fs::write(&junk, b"not an image").unwrap();
+    assert!(guard.inspect_original_file(&junk).await.is_err());
+    let empty = dir.join("empty.png");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(matches!(
+        guard.inspect_original_file(&empty).await,
+        Err(ImageGuardError::EmptyPayload)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}

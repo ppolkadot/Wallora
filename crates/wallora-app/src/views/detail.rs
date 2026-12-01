@@ -78,6 +78,9 @@ pub struct DetailViewState<'a> {
     pub preview: DetailPreviewView<'a>,
     pub blurred_backdrop: Option<&'a iced_image::Handle>,
     pub actual_pixels: bool,
+    /// Physical pixels per logical pixel (app UI scale × Windows DPI scale). 1:1 mode divides
+    /// decoded image pixels by this so one image pixel maps to one screen pixel.
+    pub device_pixel_ratio: f32,
     pub can_step_prev: bool,
     pub can_step_next: bool,
     pub web_tools_expanded: bool,
@@ -85,6 +88,26 @@ pub struct DetailViewState<'a> {
     pub download: DetailDownloadView<'a>,
     pub default_filename: Option<String>,
     pub copy_feedback: Option<&'a str>,
+}
+
+/// Logical size that shows `handle`'s decoded pixels 1:1 on screen, or `None` when the handle
+/// carries no pixel dimensions.
+pub(crate) fn actual_pixel_size(
+    handle: &iced_image::Handle,
+    device_pixel_ratio: f32,
+) -> Option<(f32, f32)> {
+    let iced_image::Handle::Rgba { width, height, .. } = handle else {
+        return None;
+    };
+    if *width == 0 || *height == 0 {
+        return None;
+    }
+    let ratio = if device_pixel_ratio.is_finite() && device_pixel_ratio > 0.0 {
+        device_pixel_ratio
+    } else {
+        1.0
+    };
+    Some((*width as f32 / ratio, *height as f32 / ratio))
 }
 
 /// Formats a byte count cleanly for wallpaper metadata and download status.
@@ -513,14 +536,14 @@ fn build_preview_pane<'a>(state: &DetailViewState<'a>) -> Element<'a, Message> {
             fallback_used,
         } => {
             let main_img: Element<'a, Message> = if state.actual_pixels
-                && let Some(wp) = state.wallpaper
-                && wp.dimension_x > 0
-                && wp.dimension_y > 0
+                && let Some((px_w, px_h)) = actual_pixel_size(handle, state.device_pixel_ratio)
             {
+                // Sized from the *decoded* image (so a thumbnail fallback is never stretched to
+                // the original's dimensions) and corrected for UI and Windows DPI scaling.
                 scrollable(
                     iced_image(handle.clone())
-                        .width(Length::Fixed(wp.dimension_x as f32))
-                        .height(Length::Fixed(wp.dimension_y as f32))
+                        .width(Length::Fixed(px_w))
+                        .height(Length::Fixed(px_h))
                         .content_fit(ContentFit::Fill),
                 )
                 .id(Id::new("detail-preview-scroll"))
@@ -552,7 +575,14 @@ fn build_preview_pane<'a>(state: &DetailViewState<'a>) -> Element<'a, Message> {
                     ));
                 }
                 if state.actual_pixels {
-                    badges = badges.push(badge_chip("1:1 Actual Pixels", palette::SUCCESS));
+                    badges = badges.push(badge_chip(
+                        if fallback_used {
+                            "1:1 of thumbnail fallback (original too large to preview)"
+                        } else {
+                            "1:1 Actual Pixels"
+                        },
+                        palette::SUCCESS,
+                    ));
                 }
                 stack![main_img, container(badges).padding(12)]
                     .width(Length::Fill)

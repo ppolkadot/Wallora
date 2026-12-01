@@ -710,10 +710,24 @@ async fn separate_session_scopes_do_not_coalesce() {
     assert_eq!(second_page.expect("second account search").data.len(), 2);
 
     let requests = server.received_requests().await.expect("recorded requests");
+    // Observed once under full-suite load (not reproducible in 40 isolated + 15 suite runs):
+    // print every recorded request so a recurrence shows whether a scope was retried or
+    // coalesced instead of failing with a bare count.
+    let summary: Vec<String> = requests
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {} keyed={}",
+                r.method,
+                r.url,
+                r.headers.contains_key("x-api-key")
+            )
+        })
+        .collect();
     assert_eq!(
         requests.len(),
         4,
-        "primer plus three distinct scopes must each send one request"
+        "primer plus three distinct scopes must each send one request; got {summary:#?}"
     );
 
     let mut keyed = 0;

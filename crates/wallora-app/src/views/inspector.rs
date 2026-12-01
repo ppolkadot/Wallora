@@ -22,6 +22,8 @@ use crate::widgets::thumbnail::ThumbnailViewState;
 pub struct InspectorViewState<'a> {
     pub wallpaper: Option<&'a Wallpaper>,
     pub thumb: ThumbnailViewState<'a>,
+    /// Set when the full-metadata fetch for this wallpaper failed.
+    pub metadata_error: Option<&'a str>,
     pub metadata_loading: bool,
     pub has_full_metadata: bool,
     pub download_busy: bool,
@@ -85,19 +87,20 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
         .center_x(Length::Fill)
         .center_y(Length::Fill);
 
-        return container(
-            column![
-                header,
-                rule::horizontal(1).style(subtle_rule_style()),
-                empty
-            ]
-            .spacing(10),
-        )
-        .padding([12, 14])
-        .width(Length::Fixed(INSPECTOR_WIDTH))
-        .height(Length::Fill)
-        .style(inspector_style(state.appearance))
-        .into();
+        return dock(
+            container(
+                column![
+                    header,
+                    rule::horizontal(1).style(subtle_rule_style()),
+                    empty
+                ]
+                .spacing(10),
+            )
+            .padding([12, 14])
+            .width(Length::Fixed(INSPECTOR_PANEL_WIDTH))
+            .height(Length::Fill)
+            .style(inspector_style(state.appearance)),
+        );
     };
 
     let colors = palette_colors_from_hex(&wp.colors);
@@ -410,13 +413,37 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
             .wrap()
             .vertical_spacing(5)
             .into()
+    } else if let Some(error) = state.metadata_error {
+        // Metadata failed to load: say so (with Retry) rather than claiming there are no tags.
+        column![
+            text("Couldn't load full details.")
+                .size(12)
+                .font(FONT_MEDIUM)
+                .color(palette::ERROR_TEXT),
+            text(error).size(11).color(palette::TEXT_SECONDARY),
+            focusable_button_with_radius(
+                Id::new("inspector-retry-metadata"),
+                button(text("Retry").size(12).font(FONT_MEDIUM))
+                    .padding([5, 12])
+                    .style(secondary_button_style()),
+                Some(Message::InspectorRetryMetadata),
+                7.0,
+            ),
+        ]
+        .spacing(6)
+        .into()
     } else if state.metadata_loading && !state.has_full_metadata {
         text("Fetching tags…")
             .size(12)
             .color(palette::TEXT_SECONDARY)
             .into()
-    } else {
+    } else if state.has_full_metadata {
         text("No tags attached.")
+            .size(12)
+            .color(palette::TEXT_SECONDARY)
+            .into()
+    } else {
+        text("Tags appear once details load.")
             .size(12)
             .color(palette::TEXT_SECONDARY)
             .into()
@@ -438,20 +465,52 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
         .style(bento_card_style()),
     );
 
-    container(
-        column![
-            header,
-            rule::horizontal(1).style(subtle_rule_style()),
-            scrollable(content)
-                .id(Id::new("inspector-scroll"))
-                .style(slim_scrollable_style())
-                .height(Length::Fill),
-        ]
-        .spacing(10),
+    dock(
+        container(
+            column![
+                header,
+                rule::horizontal(1).style(subtle_rule_style()),
+                scrollable(content)
+                    .id(Id::new("inspector-scroll"))
+                    // Reserve a gutter so the scrollbar never paints over full-width buttons,
+                    // stat cards, or end-aligned values.
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new()
+                            .width(INSPECTOR_SCROLLBAR_WIDTH)
+                            .scroller_width(INSPECTOR_SCROLLBAR_WIDTH)
+                            .spacing(INSPECTOR_SCROLLBAR_GAP),
+                    ))
+                    .style(slim_scrollable_style())
+                    .height(Length::Fill),
+            ]
+            .spacing(10),
+        )
+        .padding([12, 14])
+        .width(Length::Fixed(INSPECTOR_PANEL_WIDTH))
+        .height(Length::Fill)
+        .style(inspector_style(state.appearance)),
     )
-    .padding([12, 14])
-    .width(Length::Fixed(INSPECTOR_WIDTH))
-    .height(Length::Fill)
-    .style(inspector_style(state.appearance))
-    .into()
+}
+
+/// Visible panel width; the dock margin keeps the total within [`INSPECTOR_WIDTH`] + 16 px,
+/// which the gallery layout already reserves.
+const INSPECTOR_PANEL_WIDTH: f32 = INSPECTOR_WIDTH;
+pub(crate) const INSPECTOR_SCROLLBAR_WIDTH: f32 = 5.0;
+pub(crate) const INSPECTOR_SCROLLBAR_GAP: f32 = 6.0;
+/// Space between the docked panel and the toolbar above, the window edge on the right, and the
+/// window bottom, so the panel never sits flush against (or clipped by) the client edge.
+pub const INSPECTOR_DOCK_MARGIN_TOP: f32 = 8.0;
+pub const INSPECTOR_DOCK_MARGIN_RIGHT: f32 = 10.0;
+pub const INSPECTOR_DOCK_MARGIN_BOTTOM: f32 = 10.0;
+
+fn dock<'a>(panel: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(panel)
+        .padding(iced::Padding {
+            top: INSPECTOR_DOCK_MARGIN_TOP,
+            right: INSPECTOR_DOCK_MARGIN_RIGHT,
+            bottom: INSPECTOR_DOCK_MARGIN_BOTTOM,
+            left: 0.0,
+        })
+        .height(Length::Fill)
+        .into()
 }

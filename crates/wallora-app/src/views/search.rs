@@ -557,6 +557,7 @@ where
         status: state.controller.status(),
         is_loading: state.controller.is_loading(),
         total: state.controller.total(),
+        can_load_more: state.controller.can_load_more(),
         selected: state.selected,
         hovered: state.hovered,
         hover_scale: state.hover_scale,

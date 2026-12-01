@@ -23,6 +23,13 @@ pub const PREVIEW_MAX_PIXELS: u64 = 150_000_000;
 pub const DEFAULT_DECODED_BYTES_BUDGET: usize = 640 * 1024 * 1024;
 
 const HEADER_MAX_ALLOC: u64 = 16 * 1024 * 1024;
+/// Header-only budget for saved originals: no size or dimension caps (nothing is decoded), only
+/// the bounded header allocation applied inside `inspect_reader_header`.
+const ORIGINAL_HEADER_BUDGET: ImageBudget = ImageBudget {
+    max_encoded_bytes: usize::MAX,
+    max_side: u32::MAX,
+    max_pixels: u64::MAX,
+};
 const THUMBNAIL_SECOND_LAYER_MAX_ALLOC: u64 = 32 * 1024 * 1024;
 const PREVIEW_SECOND_LAYER_MAX_ALLOC: u64 = 1_280 * 1024 * 1024;
 const DECODE_SCRATCH_HEADROOM: u64 = 8 * 1024 * 1024;
@@ -156,6 +163,12 @@ impl DecodedImage {
     pub fn byte_len(&self) -> usize {
         self.rgba.len()
     }
+
+    /// Takes ownership of the RGBA8 pixels without copying. The decoded-bytes budget permit is
+    /// released here, so the caller becomes responsible for bounding resident memory.
+    pub fn into_rgba(self) -> Vec<u8> {
+        self.rgba
+    }
 }
 
 #[derive(Debug)]
@@ -271,6 +284,27 @@ impl ImageGuard {
             decode_from_reader(BufReader::new(file), header, limits)
         })
         .await
+    }
+
+    /// Header-only validation of a downloaded original: confirms a supported image format and
+    /// non-zero dimensions without decoding pixels. Saving an original never renders it, so the
+    /// preview byte/dimension budgets (which exist to bound texture memory) do not apply; a
+    /// valid 80 MB or 20000 px original must save. Header parsing allocation stays bounded.
+    pub async fn inspect_original_file(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<ImageHeader, ImageGuardError> {
+        let path = path.as_ref().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let file = File::open(&path).map_err(|e| ImageGuardError::Io(e.to_string()))?;
+            let metadata = file
+                .metadata()
+                .map_err(|e| ImageGuardError::Io(e.to_string()))?;
+            check_encoded_len(metadata.len(), usize::MAX)?;
+            inspect_reader_header(BufReader::new(file), ORIGINAL_HEADER_BUDGET)
+        })
+        .await
+        .map_err(|_| ImageGuardError::TaskCancelled)?
     }
 
     async fn decode_guarded(

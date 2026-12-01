@@ -1,4 +1,4 @@
-use iced::widget::{Id, container, row, text};
+use iced::widget::{Id, container, row, scrollable, text};
 use iced::{Alignment, Element, Length, widget::column};
 use wallora_core::domain::{TopRange, Wallpaper};
 use wallora_core::services::{
@@ -7,13 +7,20 @@ use wallora_core::services::{
 
 use crate::icons::Icon;
 use crate::message::{GalleryKind, Message};
-use crate::theme::{FONT_MEDIUM, FONT_MONO, FONT_SEMIBOLD, bento_card_style, palette};
+use crate::theme::{
+    FONT_MEDIUM, FONT_MONO, FONT_SEMIBOLD, bento_card_style, palette, slim_scrollable_style,
+};
 use crate::views::top_range_label;
 use crate::widgets::apple_chrome::{
     SegmentedItem, handoff_disclosure_row, segmented_control, toolbar_pill_button,
 };
 use crate::widgets::gallery_grid::{self, GalleryGridView, GridMetrics};
 use crate::widgets::thumbnail::ThumbnailViewState;
+
+/// Maximum height of the expanded "On Wallhaven" links drawer before it scrolls internally.
+pub const HOME_LINKS_DRAWER_MAX: f32 = 200.0;
+/// Short windows get a smaller drawer so the gallery keeps a usable viewport.
+pub const HOME_LINKS_DRAWER_MAX_COMPACT: f32 = 72.0;
 
 pub const ALL_TOP_RANGES: [TopRange; 7] = [
     TopRange::OneDay,
@@ -151,6 +158,7 @@ where
         status: state.controller.status(),
         is_loading: state.controller.is_loading(),
         total: state.controller.total(),
+        can_load_more: state.controller.can_load_more(),
         selected: state.selected,
         hovered: state.hovered,
         hover_scale: state.hover_scale,
@@ -216,7 +224,21 @@ where
             );
         }
 
-        gaps_col = gaps_col.push(cards.wrap().vertical_spacing(8));
+        // Bounded drawer: the links scroll inside a capped height so expanding them can never
+        // squeeze the gallery viewport away (it previously shrank to ~0 px on short windows).
+        let drawer_max = if state.compact_height {
+            HOME_LINKS_DRAWER_MAX_COMPACT
+        } else {
+            HOME_LINKS_DRAWER_MAX
+        };
+        gaps_col = gaps_col.push(
+            container(
+                scrollable(cards.wrap().vertical_spacing(8))
+                    .style(slim_scrollable_style())
+                    .height(Length::Shrink),
+            )
+            .max_height(drawer_max),
+        );
     }
 
     let gaps_card = container(gaps_col)

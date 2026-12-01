@@ -180,6 +180,8 @@ pub enum GridKey {
     Home,
     End,
     Activate,
+    /// `R`: retry the selected tile's failed thumbnail (keyboard path to the tile's Retry button).
+    RetryThumbnail,
 }
 
 impl GridKey {
@@ -194,6 +196,7 @@ impl GridKey {
             Key::Named(Named::Home) => Some(Self::Home),
             Key::Named(Named::End) => Some(Self::End),
             Key::Named(Named::Enter) => Some(Self::Activate),
+            Key::Character(ch) if ch.eq_ignore_ascii_case("r") => Some(Self::RetryThumbnail),
             _ => None,
         }
     }
@@ -379,7 +382,7 @@ impl GridMetrics {
         let last = item_count - 1;
         let Some(curr) = current else {
             return match key {
-                GridKey::Activate => None,
+                GridKey::Activate | GridKey::RetryThumbnail => None,
                 GridKey::End => Some(last),
                 _ => Some(0),
             };
@@ -396,7 +399,7 @@ impl GridMetrics {
             GridKey::PageDown => (curr + page_step).min(last),
             GridKey::Home => 0,
             GridKey::End => last,
-            GridKey::Activate => curr,
+            GridKey::Activate | GridKey::RetryThumbnail => curr,
         };
         Some(next)
     }
@@ -435,6 +438,8 @@ where
     pub status: &'a DiscoveryStatus,
     pub is_loading: bool,
     pub total: Option<u64>,
+    /// More pages exist and none is in flight (drives the footer "Load more").
+    pub can_load_more: bool,
     pub selected: Option<usize>,
     pub hovered: Option<usize>,
     pub hover_scale: f32,
@@ -455,6 +460,10 @@ fn gallery_empty_refresh_id(kind: GalleryKind) -> Id {
 
 fn gallery_error_account_id(kind: GalleryKind) -> Id {
     Id::from(format!("gallery-{kind:?}-error-account"))
+}
+
+pub fn gallery_load_more_id(kind: GalleryKind) -> Id {
+    Id::from(format!("gallery-{kind:?}-load-more"))
 }
 
 fn gallery_similar_handoff_id(kind: GalleryKind) -> Id {
@@ -575,9 +584,21 @@ where
                 Some(total) => format!("Showing {} of {} wallpapers", state.items.len(), total),
                 None => format!("Showing {} wallpapers", state.items.len()),
             };
-            container(text(summary).size(12).color(palette::TEXT_SECONDARY))
-                .padding([12, 0])
-                .into()
+            let mut footer_row = row![text(summary).size(12).color(palette::TEXT_SECONDARY)]
+                .spacing(12)
+                .align_y(Alignment::Center);
+            // Iced emits no scroll events when the content does not overflow, so a short page on
+            // a tall window could never paginate. An explicit button always offers the next page.
+            if state.can_load_more {
+                footer_row = footer_row.push(focusable_button(
+                    gallery_load_more_id(state.kind),
+                    button(text("Load more").size(12).font(FONT_MEDIUM))
+                        .padding([6, 14])
+                        .style(secondary_button_style()),
+                    Some(Message::GalleryLoadMore(state.kind)),
+                ));
+            }
+            container(footer_row).padding([12, 0]).into()
         }
     };
     grid_rows = grid_rows.push(footer);
