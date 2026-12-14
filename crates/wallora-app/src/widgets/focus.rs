@@ -8,10 +8,11 @@ use iced::advanced::{Clipboard, Shell, mouse, overlay};
 use iced::keyboard::{self, Key, key::Named};
 use iced::{Background, Border, Color, Element, Event, Length, Rectangle, Size, Vector};
 
-use crate::theme::palette;
+use crate::theme::{hc, palette};
 
 const FOCUS_GAP_WIDTH: f32 = 2.0;
 const FOCUS_RING_WIDTH: f32 = 2.0;
+const CIRCLE_FOCUS_GAP_WIDTH: f32 = 1.0;
 
 /// Reveals the focused widget inside each of its vertical scroll viewports.
 pub fn reveal_focused<T>() -> impl Operation<T> {
@@ -147,7 +148,18 @@ struct FocusState {
     id: Option<Id>,
     focused: bool,
     command_held: bool,
+    /// When the Control latch was last set, so a fresh latch is trusted over the OS poll.
+    command_latched_at: Option<std::time::Instant>,
 }
+
+/// A latch younger than this is trusted without asking the OS. A precision touchpad pinch
+/// delivers Control down, the wheel notch and Control up in one burst, and by the time the wheel
+/// event is handled the OS key state may already read "up". A genuinely stuck latch is old.
+#[cfg(not(test))]
+const COMMAND_LATCH_GRACE: std::time::Duration = std::time::Duration::from_millis(400);
+/// Tests drive events back to back, so a stale latch is modelled by a zero grace.
+#[cfg(test)]
+const COMMAND_LATCH_GRACE: std::time::Duration = std::time::Duration::ZERO;
 
 impl Focusable for FocusState {
     fn is_focused(&self) -> bool {
@@ -243,6 +255,7 @@ pub struct FocusRing<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer
     content: Element<'a, Message, Theme, Renderer>,
     mode: FocusMode<Message>,
     radius: f32,
+    circle: Option<f32>,
     on_command_wheel: Option<fn(f32) -> Message>,
     adjustment: Option<(Message, Message)>,
 }
@@ -267,6 +280,7 @@ impl<'a, Message, Theme, Renderer> FocusRing<'a, Message, Theme, Renderer> {
                 on_activate: None,
             },
             radius: 6.0,
+            circle: None,
             on_command_wheel: None,
             adjustment: None,
         }
@@ -279,6 +293,7 @@ impl<'a, Message, Theme, Renderer> FocusRing<'a, Message, Theme, Renderer> {
             content: content.into(),
             mode: FocusMode::ObserveChild,
             radius: 6.0,
+            circle: None,
             on_command_wheel: None,
             adjustment: None,
         }
@@ -323,6 +338,13 @@ impl<'a, Message, Theme, Renderer> FocusRing<'a, Message, Theme, Renderer> {
         self
     }
 
+    /// Draws a circular ring hugging a centred disc of `diameter` instead of a rounded rectangle
+    /// around the whole control, for round controls that have a larger hit target.
+    pub fn circle(mut self, diameter: f32) -> Self {
+        self.circle = Some(diameter.max(0.0));
+        self
+    }
+
     /// Handles a vertical command-wheel gesture before the wrapped scrollable.
     pub fn on_command_wheel(mut self, message: fn(f32) -> Message) -> Self {
         self.on_command_wheel = Some(message);
@@ -340,6 +362,7 @@ impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for FocusRing<'_, Message, Theme, Renderer>
 where
     Message: Clone,
+    Theme: iced::theme::Base,
     Renderer: iced::advanced::Renderer,
 {
     fn size(&self) -> Size<Length> {
@@ -456,9 +479,22 @@ where
             }
         }
         if let Some(on_wheel) = self.on_command_wheel {
+            // `command_held` is latched from window events and a lost release would leave it set
+            // forever, turning every plain wheel notch over the grid into a zoom that the
+            // scrollable never sees. Ask the OS before trusting the latch.
+            if state.command_held
+                && matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
+                && state
+                    .command_latched_at
+                    .is_none_or(|at| at.elapsed() > COMMAND_LATCH_GRACE)
+                && !control_key_down()
+            {
+                state.command_held = false;
+            }
             match event {
                 Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                     state.command_held = modifiers.command();
+                    state.command_latched_at = state.command_held.then(std::time::Instant::now);
                 }
                 Event::Window(iced::window::Event::Unfocused) => state.command_held = false,
                 Event::Mouse(mouse::Event::WheelScrolled { delta })
@@ -569,18 +605,39 @@ where
 
         let state = tree.state.downcast_ref::<FocusState>();
         if state.focused {
-            let bounds = layout.bounds();
-            let gap_bounds = bounds.expand(FOCUS_GAP_WIDTH);
-            let ring_bounds = bounds.expand(FOCUS_GAP_WIDTH + FOCUS_RING_WIDTH);
+            // Unlike a single outline, a black gap plus a bright outer ring is visible on
+            // a filled highlight, a bright photograph, or an opaque dark panel.
+            let high_contrast = theme.palette().is_some_and(|p| p.primary == hc::HIGHLIGHT);
+            let (gap_ink, ring_ink) = if high_contrast {
+                (hc::FACE, hc::HOTLIGHT)
+            } else {
+                (palette::CANVAS, palette::WARNING)
+            };
+            let (bounds, gap_width, radius) = match self.circle {
+                Some(diameter) => {
+                    // Tight ring for round controls: 1 px separation gap, then the 2 px ring.
+                    let area = layout.bounds();
+                    let disc = Rectangle {
+                        x: (area.x + (area.width - diameter) / 2.0).round(),
+                        y: (area.y + (area.height - diameter) / 2.0).round(),
+                        width: diameter,
+                        height: diameter,
+                    };
+                    (disc, CIRCLE_FOCUS_GAP_WIDTH, diameter / 2.0)
+                }
+                None => (layout.bounds(), FOCUS_GAP_WIDTH, self.radius),
+            };
+            let gap_bounds = bounds.expand(gap_width);
+            let ring_bounds = bounds.expand(gap_width + FOCUS_RING_WIDTH);
 
             // Quad borders draw inside `bounds`, so outer rings expand cleanly around the child.
             renderer.fill_quad(
                 Quad {
                     bounds: gap_bounds,
                     border: Border {
-                        color: palette::CANVAS,
-                        width: FOCUS_GAP_WIDTH,
-                        radius: (self.radius + FOCUS_GAP_WIDTH).into(),
+                        color: gap_ink,
+                        width: gap_width,
+                        radius: (radius + gap_width).into(),
                     },
                     ..Quad::default()
                 },
@@ -590,9 +647,9 @@ where
                 Quad {
                     bounds: ring_bounds,
                     border: Border {
-                        color: palette::WARNING,
+                        color: ring_ink,
                         width: FOCUS_RING_WIDTH,
-                        radius: (self.radius + FOCUS_GAP_WIDTH + FOCUS_RING_WIDTH).into(),
+                        radius: (radius + gap_width + FOCUS_RING_WIDTH).into(),
                     },
                     ..Quad::default()
                 },
@@ -640,7 +697,7 @@ impl<'a, Message, Theme, Renderer> From<FocusRing<'a, Message, Theme, Renderer>>
     for Element<'a, Message, Theme, Renderer>
 where
     Message: Clone + 'a,
-    Theme: 'a,
+    Theme: iced::theme::Base + 'a,
     Renderer: iced::advanced::Renderer + 'a,
 {
     fn from(ring: FocusRing<'a, Message, Theme, Renderer>) -> Self {
@@ -657,7 +714,7 @@ pub fn focusable_button<'a, Message, Theme, Renderer>(
 ) -> Element<'a, Message, Theme, Renderer>
 where
     Message: Clone + 'a,
-    Theme: iced::widget::button::Catalog + 'a,
+    Theme: iced::theme::Base + iced::widget::button::Catalog + 'a,
     Renderer: iced::advanced::Renderer + 'a,
 {
     focusable_button_with_radius(id, button, on_activate, 9.0)
@@ -672,7 +729,7 @@ pub fn focusable_button_with_radius<'a, Message, Theme, Renderer>(
 ) -> Element<'a, Message, Theme, Renderer>
 where
     Message: Clone + 'a,
-    Theme: iced::widget::button::Catalog + 'a,
+    Theme: iced::theme::Base + iced::widget::button::Catalog + 'a,
     Renderer: iced::advanced::Renderer + 'a,
 {
     let button = match &on_activate {
@@ -696,6 +753,24 @@ enum FrameMode {
 
 struct ReflowState(bool);
 struct VisibilityState(bool);
+
+/// Whether the OS still reports Control as down. Unknown platforms trust the event latch.
+#[cfg(not(test))]
+fn control_key_down() -> bool {
+    wallora_windows::control_key_down().unwrap_or(true)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test override for the OS Control state; `None` trusts the event latch.
+    pub(crate) static TEST_CONTROL_KEY: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn control_key_down() -> bool {
+    TEST_CONTROL_KEY.with(std::cell::Cell::get).unwrap_or(true)
+}
 
 /// Keeps a view's widget state while its visibility or layout changes.
 pub struct ViewFrame<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> {
@@ -1024,6 +1099,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::advanced::Renderer as _;
     use iced::advanced::clipboard::Null as NullClipboard;
     use iced::advanced::renderer::{Headless, Style as RendererStyle};
     use iced::advanced::widget::operation::focusable;
@@ -1336,6 +1412,27 @@ mod tests {
             .iter()
             .any(|px| px[0] >= 245 && px[1] >= 205 && px[1] <= 225 && px[2] <= 30);
         assert!(has_focus_ring, "expected #FFD60A focus ring in screenshot");
+
+        renderer.reset(Rectangle::with_size(bounds));
+        ui.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &crate::theme::wallora_high_contrast_theme(),
+            &RendererStyle::default(),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &Rectangle::with_size(bounds),
+        );
+        let hc_pixels = renderer.screenshot(Size::new(400, 320), 1.0, hc::FACE);
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(hc_pixels.as_chunks::<4>().0)
+                .any(|(normal, high)| normal[..3] == [255, 214, 10] && high[..3] == [255, 255, 0]),
+            "the same focused edge uses the high-contrast hotlight, not the normal warning color"
+        );
     }
 
     #[test]

@@ -10,24 +10,31 @@ use wallora_core::services::cache::CacheStats;
 use wallora_core::services::{ImageGuard, SessionManager};
 use wallora_core::storage::AppPaths;
 
-use crate::icons::Icon;
-use crate::message::{Message, ProxyModeChoice};
+use crate::icons::{Icon, icon};
+use crate::message::{Message, ProxyModeChoice, Route};
 use crate::theme::{
-    FONT_MEDIUM, FONT_MONO, FONT_SEMIBOLD, apple_progress_style, apple_slider_style,
-    apple_toggler_style, badge_chip_style, input_style, palette, pill_button_style,
-    primary_button_style, secondary_button_style, slim_scrollable_style, status_tint_style,
+    FONT_MEDIUM, FONT_SEMIBOLD, apple_progress_style, apple_slider_style, apple_toggler_style,
+    input_style, palette, pill_button_style, secondary_button_style, slim_scrollable_style,
 };
 use crate::widgets::apple_chrome::{
-    SegmentedItem, handoff_disclosure_row, segmented_control, settings_group, settings_row,
-    toolbar_pill_button,
+    SegmentedItem, handoff_disclosure_row, handoff_disclosure_stacked, segmented_control,
+    settings_group, toolbar_pill_button,
 };
 use crate::widgets::focus::{FocusRing, focusable_button_with_radius};
+use crate::widgets::scroll_chain::page_scroller;
+
+/// Scrollable carrying the whole Settings page.
+pub const SCROLL_ID: &str = "settings-scroll";
 
 pub struct SettingsViewState<'a> {
+    /// Available logical width after the shell removes navigation and gutters.
+    pub content_width: f32,
+    pub active_section: &'static str,
     pub paths: &'a AppPaths,
     pub session: &'a SessionManager,
     pub ui_prefs: &'a UiPreferences,
     pub vibrancy_active: bool,
+    pub glass_mode: crate::theme::GlassMode,
     pub system_reduced_motion: bool,
     pub proxy_mode: ProxyModeChoice,
     pub proxy_url_input: &'a str,
@@ -120,27 +127,201 @@ pub(crate) fn describe_cache_cap_error(error: &CacheCapError) -> String {
     }
 }
 
+/// Status line under the material picker, naming the surface mode that actually resolved.
+pub fn vibrancy_note(
+    mode: crate::theme::GlassMode,
+    backdrop: BackdropMode,
+    vibrancy_active: bool,
+) -> &'static str {
+    use crate::theme::GlassMode;
+    match mode {
+        GlassMode::Solid => "High contrast is on. Wallora uses opaque surfaces.",
+        GlassMode::Frosted if backdrop == BackdropMode::Solid => "Solid selected. No transparency.",
+        GlassMode::Glass if vibrancy_active && backdrop == BackdropMode::Mica => {
+            "Windows Mica uses your desktop wallpaper, not windows behind Wallora."
+        }
+        GlassMode::Glass if vibrancy_active => "Windows Acrylic blurs what is behind Wallora.",
+        GlassMode::Frosted | GlassMode::Glass => {
+            "Windows transparency is off or unavailable. Using an opaque surface."
+        }
+    }
+}
+
+/// Read-only preferences are values, not switches. The glyph communicates state without colour.
+fn state_value<'a>(label: &'static str, on: bool) -> Element<'a, Message> {
+    let ink = if on {
+        palette::TEXT_PRIMARY
+    } else {
+        palette::TEXT_SECONDARY
+    };
+    row![
+        icon(if on { Icon::Check } else { Icon::Close }, 12.0, ink),
+        text(label).size(12).font(FONT_SEMIBOLD).color(ink),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+const STACK_ROWS_BELOW: f32 = 620.0;
+pub(super) const PROVIDER_TARGET: &str = "settings-provider-account";
+
+const JUMP_LINKS: [(&str, &str); 7] = [
+    ("Appearance", "settings-backdrop-acrylic"),
+    ("Gallery", "settings-framing-cover"),
+    ("Wallhaven defaults", PROVIDER_TARGET),
+    ("Network proxy", "settings-proxy-system"),
+    ("Image cache", "settings-cache-cap-input"),
+    ("Local folders", "settings-copy-path-config"),
+    ("About", "settings-about"),
+];
+
+/// Locate the section at the top of the actual scroll viewport. Text wraps, font scaling
+/// and variable diagnostics change the bounds, so no row counts or pixel offsets are assumed.
+pub(crate) fn visible_section() -> impl iced::advanced::widget::Operation<&'static str> {
+    SectionAtTop::default()
+}
+
+#[derive(Default)]
+struct SectionAtTop {
+    top: Option<f32>,
+    bottom: bool,
+    selected: Option<&'static str>,
+}
+
+impl iced::advanced::widget::Operation<&'static str> for SectionAtTop {
+    fn traverse(
+        &mut self,
+        visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<&'static str>),
+    ) {
+        visit(self);
+    }
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: iced::Rectangle,
+        content: iced::Rectangle,
+        translation: iced::Vector,
+        _: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if id == Some(&Id::new(SCROLL_ID)) {
+            self.top = Some(bounds.y + translation.y + 8.0);
+            let max = (content.height - bounds.height).max(0.0);
+            self.bottom = max > 1.0 && translation.y >= max - 1.0;
+        }
+    }
+    fn container(&mut self, id: Option<&Id>, bounds: iced::Rectangle) {
+        let Some(top) = self.top else {
+            return;
+        };
+        if let Some((_, target)) = JUMP_LINKS
+            .iter()
+            .find(|(_, target)| id == Some(&section_id(target)))
+            && (self.selected.is_none() || self.bottom || bounds.y <= top)
+        {
+            self.selected = Some(*target);
+        }
+    }
+    fn finish(&self) -> iced::advanced::widget::operation::Outcome<&'static str> {
+        self.selected.map_or(
+            iced::advanced::widget::operation::Outcome::None,
+            iced::advanced::widget::operation::Outcome::Some,
+        )
+    }
+}
+fn section_id(target: &str) -> Id {
+    Id::from(format!("settings-section-{target}"))
+}
+
+fn settings_index<'a>(active_section: &str) -> Element<'a, Message> {
+    let mut links = row![].spacing(3);
+    for (label, target) in JUMP_LINKS {
+        let selected = target == active_section;
+        let link = button(text(label).size(12).font(FONT_SEMIBOLD))
+            .padding([4, 7])
+            .style(pill_button_style(selected));
+        links = links.push(focusable_button_with_radius(
+            Id::from(format!("settings-jump-{target}")),
+            link,
+            Some(Message::SettingsJump(target)),
+            999.0,
+        ));
+    }
+    links.wrap().vertical_spacing(4).into()
+}
+
+pub(super) fn preference_row<'a>(
+    stacked: bool,
+    label: &'a str,
+    hint: Option<&'a str>,
+    value: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let mut copy = column![
+        text(label)
+            .size(13)
+            .font(FONT_MEDIUM)
+            .color(palette::TEXT_PRIMARY)
+    ]
+    .spacing(3);
+    if let Some(hint) = hint {
+        copy = copy.push(
+            text(hint)
+                .size(12)
+                .font(FONT_SEMIBOLD)
+                .color(palette::TEXT_SECONDARY)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+    if stacked {
+        column![copy, value].spacing(8).width(Length::Fill).into()
+    } else {
+        row![
+            copy.width(Length::FillPortion(9)),
+            container(value).align_right(Length::FillPortion(8))
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+    }
+}
+
+fn feedback<'a>(error: bool, message: &'a str) -> Element<'a, Message> {
+    let ink = if error {
+        palette::ERROR_TEXT
+    } else {
+        palette::SUCCESS
+    };
+    row![
+        icon(if error { Icon::Close } else { Icon::Check }, 14.0, ink),
+        text(message)
+            .size(12)
+            .font(FONT_SEMIBOLD)
+            .color(ink)
+            .wrapping(text::Wrapping::WordOrGlyph)
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
+    let stacked = state.content_width < STACK_ROWS_BELOW;
+    let settings_row = |label, hint, control| preference_row(stacked, label, hint, control);
     let defaults = state.session.browse_defaults();
     let config_path = state.paths.config_dir.display().to_string();
     let cache_path = state.paths.cache_dir.display().to_string();
     let data_path = state.paths.data_dir.display().to_string();
     let logs_path = state.paths.logs_dir.display().to_string();
 
-    let effective_reduced_motion = state
-        .ui_prefs
-        .reduce_motion
-        .unwrap_or(state.system_reduced_motion);
-    let motion_subtitle = match state.ui_prefs.reduce_motion {
-        None => {
-            if state.system_reduced_motion {
-                "Following Windows (Reduce motion enabled)"
-            } else {
-                "Following Windows (Full spring animations)"
-            }
-        }
-        Some(true) => "Manual override: tile hover animation disabled",
-        Some(false) => "Manual override: tile hover animation enabled",
+    let motion_subtitle = if state.glass_mode == crate::theme::GlassMode::Solid {
+        "Windows High Contrast is on. Animations stay off."
+    } else if state.ui_prefs.reduce_motion.is_none() && state.system_reduced_motion {
+        "Windows currently reduces motion."
+    } else if state.ui_prefs.reduce_motion.is_none() {
+        "Windows currently allows animations."
+    } else {
+        "Choose whether animations follow Windows or use your own preference."
     };
 
     let scale = state.ui_prefs.ui_scale_percent;
@@ -153,7 +334,7 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
                 Message::SetUiScalePercent
             )
             .step(5u16)
-            .width(Length::Fixed(140.0))
+            .width(Length::Fixed(if stacked { 108.0 } else { 140.0 }))
             .height(24)
             .style(apple_slider_style()),
         )
@@ -164,15 +345,15 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
         ),
         text(format!("{scale}%"))
             .size(12)
-            .font(FONT_MONO)
+            .font(FONT_SEMIBOLD)
             .color(palette::TEXT_PRIMARY),
         focusable_button_with_radius(
             Id::new("settings-ui-scale-reset"),
-            button(text("Reset").size(12).font(FONT_MEDIUM))
-                .padding([5, 9])
+            button(text("Reset").size(12).font(FONT_SEMIBOLD))
+                .padding([7, 12])
                 .style(secondary_button_style()),
             (state.ui_prefs.ui_scale_percent != 100).then_some(Message::ResetUiScale),
-            7.0,
+            999.0
         ),
     ]
     .spacing(8)
@@ -205,68 +386,32 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
         true,
     );
 
-    let window_controls = segmented_control(
-        vec![
-            SegmentedItem {
-                id: Id::new("settings-controls-macos"),
-                label: "macOS Traffic Lights",
-                icon: None,
-                active: state.ui_prefs.macos_traffic_lights,
-                message: Message::ToggleMacosTrafficLights(true),
-            },
-            SegmentedItem {
-                id: Id::new("settings-controls-native"),
-                label: "Native Windows",
-                icon: None,
-                active: !state.ui_prefs.macos_traffic_lights,
-                message: Message::ToggleMacosTrafficLights(false),
-            },
-        ],
+    let motion_controls = segmented_control(
+        [
+            (None, "Match Windows", "settings-motion-system"),
+            (Some(true), "On", "settings-motion-toggle"),
+            (Some(false), "Off", "settings-motion-off"),
+        ]
+        .into_iter()
+        .map(|(choice, label, id)| SegmentedItem {
+            id: Id::new(id),
+            label,
+            icon: None,
+            active: state.ui_prefs.reduce_motion == choice,
+            message: choice.map_or(
+                Message::ResetReduceMotionToSystem,
+                Message::ToggleReduceMotion,
+            ),
+        })
+        .collect(),
         true,
     );
-
-    let motion_controls = row![
-        FocusRing::new(
-            Id::new("settings-motion-toggle"),
-            toggler(effective_reduced_motion)
-                .on_toggle(Message::ToggleReduceMotion)
-                .size(24.0)
-                .style(apple_toggler_style()),
-        )
-        .radius(999.0)
-        .on_activate(Message::ToggleReduceMotion(!effective_reduced_motion)),
-        focusable_button_with_radius(
-            Id::new("settings-motion-system"),
-            button(text("Match Windows").size(12).font(FONT_MEDIUM))
-                .padding([5, 9])
-                .style(pill_button_style(state.ui_prefs.reduce_motion.is_none())),
-            Some(Message::ResetReduceMotionToSystem),
-            7.0,
-        ),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let framing_controls = segmented_control(
-        vec![
-            SegmentedItem {
-                id: Id::new("settings-framing-cover"),
-                label: "Fill 16:10 (Cover)",
-                icon: Some(Icon::AspectFill),
-                active: state.ui_prefs.tile_fit_cover,
-                message: Message::ToggleTileFitMode,
-            },
-            SegmentedItem {
-                id: Id::new("settings-framing-contain"),
-                label: "Whole Image (Fit)",
-                icon: Some(Icon::AspectFit),
-                active: !state.ui_prefs.tile_fit_cover,
-                message: Message::ToggleTileFitMode,
-            },
-        ],
-        true,
+    let framing_controls = crate::widgets::apple_chrome::thumbnail_framing_control(
+        state.ui_prefs.tile_fit_cover,
+        Id::new("settings-framing-cover"),
+        Id::new("settings-framing-contain"),
+        Message::SetTileFitMode,
     );
-
     let always_meta_control = FocusRing::new(
         Id::new("settings-always-show-meta"),
         toggler(state.ui_prefs.always_show_tile_meta)
@@ -279,44 +424,39 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
         !state.ui_prefs.always_show_tile_meta,
     ));
 
-    let vibrancy_note = if state.ui_prefs.backdrop_mode == BackdropMode::Solid {
-        "Solid high-contrast backdrop active (shader disabled)"
-    } else if state.vibrancy_active {
-        "Windows 11 DWM vibrancy active"
-    } else {
-        "Windows vibrancy unavailable. Using solid surfaces."
-    };
+    let vibrancy_note = vibrancy_note(
+        state.glass_mode,
+        state.ui_prefs.backdrop_mode,
+        state.vibrancy_active,
+    );
 
     let appearance_group = settings_group(
-        "Appearance & Accessibility",
-        Some(
-            "Tahoe Liquid Glass rendering, display scaling (Ctrl + / - / 0), and comfort controls.",
-        ),
+        "Appearance",
+        None,
         vec![
+            settings_row("Window material", Some(vibrancy_note), material_controls),
             settings_row(
-                "Interface Scale",
-                Some("Scale text, spacing, and chrome between 90% and 150%"),
+                "Interface scale",
+                Some("90–150%. Ctrl +, Ctrl − and Ctrl 0 adjust or reset the scale."),
                 scale_controls.into(),
             ),
-            settings_row("Window Material", Some(vibrancy_note), material_controls),
+            settings_row("Reduce motion", Some(motion_subtitle), motion_controls),
+        ],
+    );
+    let gallery_group = settings_group(
+        "Gallery",
+        None,
+        vec![
             settings_row(
-                "Window Controls",
-                Some("Frameless macOS traffic lights or standard Windows title bar"),
-                window_controls,
-            ),
-            settings_row(
-                "Reduce Motion",
-                Some(motion_subtitle),
-                motion_controls.into(),
-            ),
-            settings_row(
-                "Default Tile Framing",
-                Some("Crop edge-to-edge or show full original aspect ratio"),
+                "Thumbnail framing",
+                Some("Fill crops to the preview. Fit shows the entire image."),
                 framing_controls,
             ),
             settings_row(
-                "Always Show Tile Metadata",
-                Some("Keep resolution and purity badges visible without hovering"),
+                "Always show details",
+                Some(
+                    "Keep file details on the preview. Resolution and rating are always shown below it.",
+                ),
                 always_meta_control.into(),
             ),
         ],
@@ -326,109 +466,31 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
         state.session.active_account(),
         state.session.user_settings(),
     ) {
-        (Some(acct), Some(_)) => format!("Applied from upstream account (@{})", acct.username),
+        (Some(acct), Some(_)) => format!("Synced from @{}", acct.username),
         (Some(acct), None) => format!(
-            "Signed in as @{} (upstream settings not yet loaded; using guest defaults)",
+            "Using guest defaults until settings for @{} load.",
             acct.username
         ),
-        _ => {
-            "Guest defaults (sign in under Account to load upstream Wallhaven defaults)".to_string()
-        }
+        _ => "Guest defaults. Sign in under Account to see your Wallhaven preferences.".to_string(),
     };
 
-    let category_chips =
-        row![
-            container(text("General").size(11).font(FONT_MEDIUM).color(
-                if defaults.categories.general {
-                    palette::SUCCESS
-                } else {
-                    palette::TEXT_SECONDARY
-                }
-            ))
-            .padding([3, 8])
-            .style(badge_chip_style(if defaults.categories.general {
-                palette::SUCCESS
-            } else {
-                palette::MUTED
-            })),
-            container(text("Anime").size(11).font(FONT_MEDIUM).color(
-                if defaults.categories.anime {
-                    palette::SUCCESS
-                } else {
-                    palette::TEXT_SECONDARY
-                }
-            ))
-            .padding([3, 8])
-            .style(badge_chip_style(if defaults.categories.anime {
-                palette::SUCCESS
-            } else {
-                palette::MUTED
-            })),
-            container(text("People").size(11).font(FONT_MEDIUM).color(
-                if defaults.categories.people {
-                    palette::SUCCESS
-                } else {
-                    palette::TEXT_SECONDARY
-                }
-            ))
-            .padding([3, 8])
-            .style(badge_chip_style(if defaults.categories.people {
-                palette::SUCCESS
-            } else {
-                palette::MUTED
-            })),
-        ]
-        .spacing(6);
+    let category_chips = row![
+        state_value("General", defaults.categories.general),
+        state_value("Anime", defaults.categories.anime),
+        state_value("People", defaults.categories.people),
+    ]
+    .spacing(10)
+    .wrap()
+    .vertical_spacing(5);
 
-    let purity_chips =
-        row![
-            container(
-                text("SFW")
-                    .size(11)
-                    .font(FONT_MEDIUM)
-                    .color(if defaults.purity.sfw {
-                        palette::SUCCESS
-                    } else {
-                        palette::TEXT_SECONDARY
-                    })
-            )
-            .padding([3, 8])
-            .style(badge_chip_style(if defaults.purity.sfw {
-                palette::SUCCESS
-            } else {
-                palette::MUTED
-            })),
-            container(text("Sketchy").size(11).font(FONT_MEDIUM).color(
-                if defaults.purity.sketchy {
-                    palette::WARNING
-                } else {
-                    palette::TEXT_SECONDARY
-                }
-            ))
-            .padding([3, 8])
-            .style(badge_chip_style(if defaults.purity.sketchy {
-                palette::WARNING
-            } else {
-                palette::MUTED
-            })),
-            container(
-                text("NSFW")
-                    .size(11)
-                    .font(FONT_MEDIUM)
-                    .color(if defaults.purity.nsfw {
-                        palette::ERROR_TEXT
-                    } else {
-                        palette::TEXT_SECONDARY
-                    })
-            )
-            .padding([3, 8])
-            .style(badge_chip_style(if defaults.purity.nsfw {
-                palette::ERROR_TEXT
-            } else {
-                palette::MUTED
-            })),
-        ]
-        .spacing(6);
+    let purity_chips = row![
+        state_value("SFW", defaults.purity.sfw),
+        state_value("Sketchy", defaults.purity.sketchy),
+        state_value("NSFW", defaults.purity.nsfw),
+    ]
+    .spacing(10)
+    .wrap()
+    .vertical_spacing(5);
 
     let resolutions_summary = if defaults.resolutions.is_empty() {
         "Any".to_string()
@@ -452,14 +514,44 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
     };
 
     let mut upstream_rows: Vec<Element<'a, Message>> = vec![
-        text(source_label)
-            .size(12)
-            .color(palette::TEXT_SECONDARY)
-            .into(),
+        row![
+            column![
+                text("Preference source")
+                    .size(13)
+                    .font(FONT_MEDIUM)
+                    .color(palette::TEXT_PRIMARY),
+                text(source_label)
+                    .size(12)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette::TEXT_SECONDARY)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            focusable_button_with_radius(
+                Id::new(PROVIDER_TARGET),
+                button(text("Account").size(12).font(FONT_SEMIBOLD))
+                    .padding([6, 12])
+                    .style(secondary_button_style()),
+                Some(Message::Navigate(Route::Account)),
+                999.0
+            )
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into(),
         settings_row("Categories", None, category_chips.into()),
-        settings_row("Purity", None, purity_chips.into()),
         settings_row(
-            "Feed Layout",
+            "Purity",
+            Some(if defaults.purity.nsfw {
+                "Signed-in browsing starts with every rating on; change it from the filters."
+            } else {
+                "Guests browse SFW only. Sign in with an API key to unlock Sketchy and NSFW."
+            }),
+            purity_chips.into(),
+        ),
+        settings_row(
+            "Feed layout",
             None,
             text(format!(
                 "{} / page · {} thumbs · Toplist {}",
@@ -468,16 +560,16 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
                 defaults.toplist_range.as_param()
             ))
             .size(12)
-            .font(FONT_MONO)
+            .font(FONT_SEMIBOLD)
             .color(palette::TEXT_SECONDARY)
             .into(),
         ),
         settings_row(
-            "Resolutions & Ratios",
+            "Resolutions and ratios",
             None,
             text(format!("{resolutions_summary} · {ratios_summary}"))
                 .size(12)
-                .font(FONT_MONO)
+                .font(FONT_SEMIBOLD)
                 .color(palette::TEXT_SECONDARY)
                 .into(),
         ),
@@ -493,59 +585,59 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
                 settings.user_blacklist.len()
             ))
             .size(12)
-            .font(FONT_MONO)
+            .font(FONT_SEMIBOLD)
             .color(palette::TEXT_SECONDARY)
             .into(),
         ));
     }
 
-    upstream_rows.push(handoff_disclosure_row(
+    let handoff = if stacked {
+        handoff_disclosure_stacked
+    } else {
+        handoff_disclosure_row
+    };
+    upstream_rows.push(handoff(
         Id::new("settings-open-upstream"),
-        "Upstream Wallhaven account settings",
-        "Account defaults and blacklists are read-only via API; edit them on wallhaven.cc.",
+        "Account settings",
+        "Edit your defaults and blacklists on the Wallhaven website.",
         "Open on wallhaven.cc",
         Message::OpenUpstreamSettings,
     ));
 
-    let upstream_group = settings_group(
-        "Upstream Wallhaven Defaults",
-        Some("Read-only browse preferences synced from your Wallhaven session."),
-        upstream_rows,
+    let upstream_group = settings_group("Wallhaven defaults", None, upstream_rows);
+
+    let mode_row = segmented_control(
+        [
+            (ProxyModeChoice::System, "System", "settings-proxy-system"),
+            (ProxyModeChoice::Direct, "Direct", "settings-proxy-direct"),
+            (ProxyModeChoice::Manual, "Manual", "settings-proxy-manual"),
+        ]
+        .into_iter()
+        .map(|(mode, label, id)| SegmentedItem {
+            id: Id::new(id),
+            label: if state.content_width >= 820.0 {
+                mode.label()
+            } else {
+                label
+            },
+            icon: None,
+            active: state.proxy_mode == mode,
+            message: Message::ProxyModeSelected(mode),
+        })
+        .collect(),
+        true,
     );
-
-    let mode_row = [
-        ProxyModeChoice::System,
-        ProxyModeChoice::Direct,
-        ProxyModeChoice::Manual,
-    ]
-    .into_iter()
-    .fold(row![].spacing(6), |r, mode| {
-        let active = state.proxy_mode == mode;
-        let id = match mode {
-            ProxyModeChoice::System => Id::new("settings-proxy-system"),
-            ProxyModeChoice::Direct => Id::new("settings-proxy-direct"),
-            ProxyModeChoice::Manual => Id::new("settings-proxy-manual"),
-        };
-        let btn = button(text(mode.label()).size(12).font(FONT_MEDIUM))
-            .padding([6, 12])
-            .style(pill_button_style(active));
-        r.push(focusable_button_with_radius(
-            id,
-            btn,
-            Some(Message::ProxyModeSelected(mode)),
-            8.0,
-        ))
-    })
-    .wrap()
-    .vertical_spacing(6);
-
     let mut proxy_rows: Vec<Element<'a, Message>> = vec![settings_row(
-        "Proxy Mode",
-        Some("Preserved across account sign-out and switches"),
-        mode_row.into(),
+        "Connection",
+        Some(
+            "System uses Windows proxy settings. Direct bypasses the proxy. Applies across accounts.",
+        ),
+        mode_row,
     )];
     if state.proxy_mode == ProxyModeChoice::Manual {
-        proxy_rows.push(
+        proxy_rows.push(settings_row(
+            "Proxy address",
+            Some("Use an HTTP or HTTPS URL."),
             FocusRing::observe_child(
                 text_input("http://127.0.0.1:8080", state.proxy_url_input)
                     .id(Id::new("settings-proxy-url-input"))
@@ -555,41 +647,21 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
                     .padding(8),
             )
             .into(),
-        );
+        ));
     }
-    proxy_rows.push(
-        row![focusable_button_with_radius(
-            Id::new("settings-apply-proxy"),
-            button(text("Apply proxy").size(12).font(FONT_SEMIBOLD))
-                .padding([7, 14])
-                .style(primary_button_style()),
-            Some(Message::ApplyProxy),
-            9.0,
-        ),]
-        .into(),
+    let apply_proxy = focusable_button_with_radius(
+        Id::new("settings-apply-proxy"),
+        button(text("Apply proxy").size(12).font(FONT_SEMIBOLD))
+            .padding([7, 12])
+            .style(secondary_button_style()),
+        Some(Message::ApplyProxy),
+        999.0,
     );
+    proxy_rows.push(container(apply_proxy).align_right(Length::Fill).into());
     if let Some((is_error, msg)) = state.proxy_feedback {
-        let color = if *is_error {
-            palette::ERROR_TEXT
-        } else {
-            palette::SUCCESS
-        };
-        proxy_rows.push(
-            container(text(msg.clone()).size(12).color(color))
-                .padding([6, 10])
-                .width(Length::Fill)
-                .style(status_tint_style(color))
-                .into(),
-        );
+        proxy_rows.push(feedback(*is_error, msg));
     }
-
-    let proxy_group = settings_group(
-        "Local Network Proxy",
-        Some(
-            "Configure an explicit HTTP(S) proxy when behind Windows PAC/WPAD or per-protocol proxies.",
-        ),
-        proxy_rows,
-    );
+    let proxy_group = settings_group("Network proxy", None, proxy_rows);
 
     let mut cache_rows: Vec<Element<'a, Message>> = Vec::new();
     if state.cache_available {
@@ -614,7 +686,7 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
                             stats.pending_deletes,
                         ))
                         .size(12)
-                        .font(FONT_MONO)
+                        .font(FONT_SEMIBOLD)
                         .color(palette::TEXT_SECONDARY),
                     ]
                     .spacing(8)
@@ -625,34 +697,36 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
                 cache_rows.push(
                     text("Cache status is loading…")
                         .size(12)
+                        .font(FONT_SEMIBOLD)
                         .color(palette::TEXT_SECONDARY)
                         .into(),
                 );
             }
         }
     } else {
-        cache_rows.push(
-            container(
-                text("Image cache unavailable in this window; images are not persisted to disk.")
-                    .size(12)
-                    .color(palette::WARNING),
-            )
-            .padding([6, 10])
-            .width(Length::Fill)
-            .style(status_tint_style(palette::WARNING))
-            .into(),
-        );
+        cache_rows.push(feedback(
+            true,
+            "Image cache unavailable. Images aren't saved to disk in this window.",
+        ));
     }
 
-    let mut cap_input = text_input("2", state.cache_cap_input)
+    let mut cap_input = text_input("e.g. 2", state.cache_cap_input)
         .id(Id::new("settings-cache-cap-input"))
         .on_input(Message::CacheCapInputChanged)
         .style(input_style())
         .padding(7)
         .width(Length::Fixed(110.0));
-    let apply_btn = button(text("Apply cache size").size(12).font(FONT_SEMIBOLD))
-        .padding([7, 14])
-        .style(primary_button_style());
+    let apply_btn = button(
+        text(if state.cache_cap_busy {
+            "Applying…"
+        } else {
+            "Apply limit"
+        })
+        .size(12)
+        .font(FONT_SEMIBOLD),
+    )
+    .padding([7, 14])
+    .style(secondary_button_style());
     if !state.cache_cap_busy {
         cap_input = cap_input.on_submit(Message::ApplyCacheCap);
     }
@@ -664,25 +738,16 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
     );
     cache_rows.push(settings_row(
         "Cache size (GB)",
-        Some("Thumbnails and preview images only; downloads remain untouched"),
+        Some("Up to 10 GB for thumbnails and previews. Downloaded wallpapers are not affected."),
         row![FocusRing::observe_child(cap_input), apply]
-            .spacing(10)
+            .spacing(8)
             .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(6)
             .into(),
     ));
     if let Some((is_error, msg)) = state.cache_cap_feedback {
-        let color = if *is_error {
-            palette::ERROR_TEXT
-        } else {
-            palette::SUCCESS
-        };
-        cache_rows.push(
-            container(text(msg.clone()).size(12).color(color))
-                .padding([6, 10])
-                .width(Length::Fill)
-                .style(status_tint_style(color))
-                .into(),
-        );
+        cache_rows.push(feedback(*is_error, msg));
     }
     cache_rows.push(
         text(format!(
@@ -691,16 +756,12 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
             state.image_guard.decoded_bytes_budget() / (1024 * 1024)
         ))
         .size(11)
-        .font(FONT_MONO)
+        .font(FONT_SEMIBOLD)
         .color(palette::TEXT_SECONDARY)
         .into(),
     );
 
-    let cache_group = settings_group(
-        "Image Cache",
-        Some("Least-recently-used disk cache bounded cleanly up to 10 GB."),
-        cache_rows,
-    );
+    let cache_group = settings_group("Image cache", None, cache_rows);
 
     let copy_path_row =
         |id_suffix: &str, label: &'static str, path: String| -> Element<'a, Message> {
@@ -715,11 +776,12 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
                 column![
                     text(label)
                         .size(12)
-                        .font(FONT_MEDIUM)
+                        .font(FONT_SEMIBOLD)
                         .color(palette::TEXT_PRIMARY),
                     text(path)
-                        .size(11)
-                        .font(FONT_MONO)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .size(12)
+                        .font(FONT_SEMIBOLD)
                         .color(palette::TEXT_SECONDARY),
                 ]
                 .spacing(2)
@@ -732,8 +794,8 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
         };
 
     let diagnostics_group = settings_group(
-        "Application Directories & Diagnostics",
-        Some("Wallora is an unofficial client and is not affiliated with Wallhaven.cc."),
+        "Local folders",
+        None,
         vec![
             copy_path_row("config", "Config directory", config_path),
             copy_path_row("data", "Data (SQLite)", data_path),
@@ -742,26 +804,66 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
         ],
     );
 
-    let body = column![
-        text("Settings")
-            .size(24)
-            .font(FONT_SEMIBOLD)
-            .color(palette::TEXT_PRIMARY),
+    let about_group = settings_group(
+        "About",
+        None,
+        vec![
+            FocusRing::new(
+                Id::new("settings-about"),
+                settings_row(
+                    "Typeface",
+                    None,
+                    text("Salted Flutters Polaris").size(13).into(),
+                ),
+            )
+            .into(),
+            text("Wallora is an unofficial client, not affiliated with Wallhaven.")
+                .size(12)
+                .font(FONT_SEMIBOLD)
+                .color(palette::TEXT_SECONDARY)
+                .into(),
+        ],
+    );
+    let compact = state.content_width < 780.0;
+    let mut body = column![].spacing(if stacked { 18 } else { 24 });
+    if compact {
+        body = body.push(settings_index(state.active_section));
+    }
+    for ((_, target), group) in JUMP_LINKS.iter().zip([
         appearance_group,
+        gallery_group,
         upstream_group,
         proxy_group,
         cache_group,
         diagnostics_group,
+        about_group,
+    ]) {
+        body = body.push(container(group).id(section_id(target)).width(Length::Fill));
+    }
+    let mut header = column![
+        text("Settings")
+            .size(if compact { 23 } else { 28 })
+            .font(FONT_SEMIBOLD)
     ]
-    .spacing(16)
-    .width(Length::Fill);
-
-    scrollable(
-        container(container(body).width(Length::Fill).max_width(720.0))
-            .width(Length::Fill)
-            .center_x(Length::Fill),
-    )
-    .style(slim_scrollable_style())
+    .spacing(6);
+    if !compact {
+        header = header.push(settings_index(state.active_section));
+    }
+    let scroller = page_scroller(
+        Id::new(SCROLL_ID),
+        scrollable(container(body).max_width(980).width(Length::Fill))
+            .id(Id::new(SCROLL_ID))
+            .on_scroll(|_| Message::SettingsScrolled)
+            .style(slim_scrollable_style())
+            .height(Length::Fill),
+    );
+    column![
+        header,
+        iced::widget::rule::horizontal(1).style(crate::theme::subtle_rule_style()),
+        scroller
+    ]
+    .spacing(if compact { 6 } else { 12 })
+    .width(Length::Fill)
     .height(Length::Fill)
     .into()
 }
@@ -769,6 +871,48 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_index_targets_are_unique_and_include_the_account_link() {
+        use std::collections::HashSet;
+        assert_eq!(
+            JUMP_LINKS
+                .iter()
+                .map(|(_, target)| *target)
+                .collect::<HashSet<_>>()
+                .len(),
+            JUMP_LINKS.len()
+        );
+        assert!(JUMP_LINKS.contains(&("Wallhaven defaults", PROVIDER_TARGET)));
+    }
+    #[test]
+    fn actual_section_bounds_determine_the_visible_jump() {
+        use iced::advanced::widget::Operation;
+        use iced::advanced::widget::operation::Outcome;
+        let mut section = SectionAtTop {
+            top: Some(213.0),
+            ..Default::default()
+        };
+        for (i, (_, target)) in JUMP_LINKS.iter().enumerate() {
+            section.container(
+                Some(&section_id(target)),
+                iced::Rectangle {
+                    y: i as f32 * 96.0,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(matches!(section.finish(), Outcome::Some(PROVIDER_TARGET)));
+        section.bottom = true;
+        section.container(
+            Some(&section_id("settings-about")),
+            iced::Rectangle {
+                y: 505.0,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(section.finish(), Outcome::Some("settings-about")));
+    }
 
     #[test]
     fn cache_cap_parser_accepts_decimal_gigabytes() {

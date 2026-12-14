@@ -1,6 +1,5 @@
 use iced::widget::{
-    Id, Space, button, column, container, image as iced_image, row, rule, scrollable, stack, text,
-    tooltip,
+    Id, Space, button, column, container, image as iced_image, row, rule, scrollable, text, tooltip,
 };
 use iced::{Alignment, Border, Color, ContentFit, Element, Length};
 use wallora_core::domain::{Category, Purity, Wallpaper};
@@ -8,15 +7,18 @@ use wallora_core::domain::{Category, Purity, Wallpaper};
 use crate::icons::{Icon, icon};
 use crate::message::{DetailCopyTarget, Message};
 use crate::theme::{
-    FONT_MEDIUM, FONT_MONO, FONT_SEMIBOLD, SurfaceAppearance, badge_chip_style, bento_card_style,
-    inspector_style, palette, pill_button_style, primary_button_style, secondary_button_style,
+    FONT_SEMIBOLD, glass, palette, pill_button_style, primary_button_style, secondary_button_style,
     slim_scrollable_style, subtle_rule_style, tooltip_style,
 };
-use crate::views::detail::{format_file_size, parse_hex_color};
-use crate::widgets::apple_chrome::{bento_stat_tile, keycap_badge, toolbar_icon_button};
+use crate::views::detail::{
+    DetailDownloadView, format_file_size, parse_hex_color, wallpaper_facts,
+};
+use crate::widgets::apple_chrome::{button_glyph, keycap_badge, toolbar_icon_button};
 use crate::widgets::aurora_shader::{aurora_box, palette_colors_from_hex};
 use crate::widgets::focus::focusable_button_with_radius;
 use crate::widgets::gallery_grid::INSPECTOR_WIDTH;
+use crate::widgets::glass_shader::{GlassCtx, glass_panel};
+use crate::widgets::scroll_chain::smooth;
 use crate::widgets::thumbnail::ThumbnailViewState;
 
 pub struct InspectorViewState<'a> {
@@ -26,9 +28,9 @@ pub struct InspectorViewState<'a> {
     pub metadata_error: Option<&'a str>,
     pub metadata_loading: bool,
     pub has_full_metadata: bool,
-    pub download_busy: bool,
+    pub download: DetailDownloadView<'a>,
     pub solid_fallback: bool,
-    pub appearance: SurfaceAppearance,
+    pub glass: GlassCtx,
 }
 
 fn purity_display(purity: Purity) -> (&'static str, Color) {
@@ -49,7 +51,6 @@ fn category_label(category: Category) -> &'static str {
 
 pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
     let header = row![
-        icon(Icon::InspectorRight, 14.0, palette::TEXT_SECONDARY),
         text("Inspector")
             .size(14)
             .font(FONT_SEMIBOLD)
@@ -74,8 +75,9 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
                     .size(14)
                     .font(FONT_SEMIBOLD)
                     .color(palette::TEXT_PRIMARY),
-                text("Click or arrow to any tile to inspect metadata, palette swatches, tags, and quick actions.")
+                text("Select a wallpaper with the mouse or arrow keys to see its details.")
                     .size(12)
+                    .font(FONT_SEMIBOLD)
                     .color(palette::TEXT_SECONDARY),
             ]
             .spacing(8)
@@ -87,112 +89,115 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
         .center_x(Length::Fill)
         .center_y(Length::Fill);
 
-        return dock(
-            container(
-                column![
-                    header,
-                    rule::horizontal(1).style(subtle_rule_style()),
-                    empty
-                ]
-                .spacing(10),
-            )
-            .padding([12, 14])
-            .width(Length::Fixed(INSPECTOR_PANEL_WIDTH))
-            .height(Length::Fill)
-            .style(inspector_style(state.appearance)),
-        );
+        return dock(inspector_panel(
+            column![
+                header,
+                rule::horizontal(1).style(subtle_rule_style()),
+                empty
+            ]
+            .spacing(10),
+            state.glass,
+        ));
     };
 
+    let preview_note = match &state.thumb {
+        ThumbnailViewState::Loaded { stale: true, .. } => {
+            Some(("Cached preview".to_owned(), palette::WARNING))
+        }
+        ThumbnailViewState::Loaded { stale: false, .. } => None,
+        ThumbnailViewState::Loading => {
+            Some(("Loading preview".to_owned(), palette::TEXT_SECONDARY))
+        }
+        ThumbnailViewState::Failed { message } => Some((
+            format!("Preview unavailable: {message}"),
+            palette::ERROR_TEXT,
+        )),
+    };
     let colors = palette_colors_from_hex(&wp.colors);
     let preview_visual: Element<'a, Message> = match state.thumb {
         ThumbnailViewState::Loaded { handle, .. } => iced_image(handle.clone())
             .width(Length::Fill)
             .height(Length::Fill)
             .content_fit(ContentFit::Cover)
-            .border_radius(10.0)
+            .border_radius(PREVIEW_RADIUS)
             .into(),
-        _ => aurora_box(colors, 10.0, 0.9, 0.15, state.solid_fallback),
+        _ => aurora_box(colors, PREVIEW_RADIUS, 0.9, 0.15, state.solid_fallback),
     };
 
     let (purity_text, purity_color) = purity_display(wp.purity);
-    let preview_badge = container(
-        row![
-            container(
-                text(purity_text)
-                    .size(10)
-                    .font(FONT_SEMIBOLD)
-                    .color(purity_color)
-            )
-            .padding([2, 7])
-            .style(badge_chip_style(purity_color)),
-            container(
-                text(format!("#{}", wp.id.as_str()))
-                    .size(10)
-                    .font(FONT_MONO)
-                    .color(palette::TEXT_PRIMARY),
-            )
-            .padding([2, 7])
-            .style(badge_chip_style(palette::BORDER_SUBTLE)),
-        ]
-        .spacing(6),
-    )
-    .padding(8);
-
-    let preview_card = container(
-        stack![preview_visual, preview_badge]
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fixed(172.0))
-    .style(|_| container::Style {
-        background: Some(palette::CANVAS.into()),
-        border: Border {
-            radius: 10.0.into(),
-            width: 1.0,
-            color: palette::BORDER_SUBTLE,
-        },
-        ..Default::default()
-    });
-
-    let can_save = (state.has_full_metadata || !wp.path.is_empty()) && !state.download_busy;
+    // Let the art own this surface; its identity and classification have a permanent caption
+    // immediately below it instead of competing with content as overlaid badges.
+    let preview_card = container(preview_visual)
+        .width(Length::Fill)
+        .height(Length::Fixed(164.0))
+        .clip(true);
+    let caption = row![
+        text(format!("#{}", wp.id.as_str()))
+            .font(FONT_SEMIBOLD)
+            .size(18)
+            .color(palette::TEXT_PRIMARY)
+            .width(Length::Fill),
+        text(purity_text)
+            .font(FONT_SEMIBOLD)
+            .size(12)
+            .color(purity_color),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(8);
+    let mut caption = column![caption].spacing(3);
+    if let Some((note, ink)) = preview_note {
+        caption = caption.push(
+            text(note)
+                .size(12)
+                .font(FONT_SEMIBOLD)
+                .color(ink)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+    let can_save = !wp.path.is_empty()
+        && !matches!(
+            state.download,
+            DetailDownloadView::PickingLocation | DetailDownloadView::Downloading { .. }
+        );
     let save_btn = focusable_button_with_radius(
         Id::new("inspector-save"),
         button(
-            row![
-                icon(
-                    Icon::Download,
-                    13.0,
-                    if can_save {
-                        palette::CANVAS
-                    } else {
-                        palette::TEXT_SECONDARY
-                    }
-                ),
-                text(if state.download_busy {
-                    "Saving…"
-                } else {
-                    "Save original"
-                })
+            text(save_label(&state.download))
                 .size(12)
                 .font(FONT_SEMIBOLD),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
         )
-        .padding([7, 12])
+        .padding([7, 10])
         .width(Length::Fill)
         .style(primary_button_style()),
         can_save.then_some(Message::DetailDownloadOriginal),
-        9.0,
+        999.0,
     );
+
+    // Long file paths remain readable without displacing keyboard actions on short windows.
+    let feedback = save_feedback(&state.download).map(|(message, color)| {
+        container(smooth(
+            scrollable(
+                text(message)
+                    .size(12)
+                    .font(FONT_SEMIBOLD)
+                    .color(color)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .id(Id::new("inspector-save-feedback-scroll"))
+            .style(slim_scrollable_style())
+            .height(Length::Shrink),
+        ))
+        .max_height(56.0)
+        .width(Length::Fill)
+    });
 
     let quick_look_btn = focusable_button_with_radius(
         Id::new("inspector-quick-look"),
         button(
             row![
-                icon(Icon::ActualSize, 13.0, palette::TEXT_PRIMARY),
-                text("Quick Look").size(12).font(FONT_MEDIUM),
+                button_glyph(Icon::ActualSize, 13.0),
+                text("Quick Look").size(12).font(FONT_SEMIBOLD),
                 keycap_badge("Space"),
             ]
             .spacing(6)
@@ -202,24 +207,24 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
         .width(Length::Fill)
         .style(secondary_button_style()),
         Some(Message::GalleryOpenQuickLook),
-        9.0,
+        999.0,
     );
 
     let secondary_actions = row![
         focusable_button_with_radius(
             Id::new("inspector-more-like"),
-            button(text("More like this").size(12).font(FONT_MEDIUM))
+            button(text("More like this").size(12).font(FONT_SEMIBOLD))
                 .padding([5, 10])
                 .style(pill_button_style(false)),
             Some(Message::DetailMoreLikeThis(wp.id.clone())),
-            8.0,
+            999.0
         ),
         focusable_button_with_radius(
             Id::new("inspector-copy-page"),
             button(
                 row![
-                    icon(Icon::Copy, 11.0, palette::TEXT_PRIMARY),
-                    text("Copy Link").size(12).font(FONT_MEDIUM),
+                    button_glyph(Icon::Copy, 11.0),
+                    text("Copy Link").size(12).font(FONT_SEMIBOLD),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
@@ -230,44 +235,18 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
                 target: DetailCopyTarget::Page,
                 url: wp.url.clone(),
             }),
-            8.0,
+            999.0
         ),
     ]
     .spacing(6)
     .wrap()
     .vertical_spacing(6);
 
-    let dims_value = if wp.ratio.is_empty() {
-        format!("{}×{}", wp.dimension_x, wp.dimension_y)
-    } else {
-        format!("{}×{} · {}", wp.dimension_x, wp.dimension_y, wp.ratio)
-    };
-    let short_ext = wp
-        .file_type
-        .split('/')
-        .next_back()
-        .unwrap_or(&wp.file_type)
-        .to_ascii_uppercase();
-    let file_value = format!("{} · {}", format_file_size(wp.file_size), short_ext);
-
-    let bento_stats = column![
-        row![
-            bento_stat_tile("Resolution", dims_value, true),
-            bento_stat_tile("File", file_value, true),
-        ]
-        .spacing(8),
-        row![
-            bento_stat_tile("Views", wp.views.to_string(), true),
-            bento_stat_tile("Favorites", wp.favorites.to_string(), true),
-        ]
-        .spacing(8),
-    ]
-    .spacing(8);
-
     let mut content = column![
         preview_card,
-        column![save_btn, quick_look_btn, secondary_actions].spacing(7),
-        bento_stats,
+        caption,
+        wallpaper_facts(wp),
+        secondary_actions,
     ]
     .spacing(12);
 
@@ -291,10 +270,7 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
                                 ..Default::default()
                             }
                         }),
-                        text(hex.as_str())
-                            .size(12)
-                            .font(FONT_MONO)
-                            .color(palette::TEXT_SECONDARY),
+                        text(hex.as_str()).size(12).font(FONT_SEMIBOLD),
                     ]
                     .spacing(5)
                     .align_y(Alignment::Center),
@@ -302,12 +278,14 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
                 .padding([5, 8])
                 .style(pill_button_style(false)),
                 Some(Message::DetailSearchColor(normalized)),
-                7.0,
+                999.0,
             );
             palette_row = palette_row.push(
                 tooltip(
                     chip,
-                    text("Filter gallery by this color").size(11),
+                    text("Filter gallery by this color")
+                        .size(11)
+                        .font(FONT_SEMIBOLD),
                     tooltip::Position::Top,
                 )
                 .style(tooltip_style()),
@@ -317,7 +295,7 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
         content = content.push(
             container(
                 column![
-                    text("Color Palette")
+                    text("Palette")
                         .size(12)
                         .font(FONT_SEMIBOLD)
                         .color(palette::TEXT_PRIMARY),
@@ -325,9 +303,8 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
                 ]
                 .spacing(8),
             )
-            .padding(11)
-            .width(Length::Fill)
-            .style(bento_card_style()),
+            .padding([4, 0])
+            .width(Length::Fill),
         );
     }
 
@@ -337,12 +314,12 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
             button(
                 text(format!("@{}", uploader.username))
                     .size(12)
-                    .font(FONT_MEDIUM),
+                    .font(FONT_SEMIBOLD),
             )
             .padding([5, 8])
             .style(pill_button_style(false)),
             Some(Message::DetailSelectUploader(uploader.username.clone())),
-            7.0,
+            999.0,
         ),
         None => text(if state.metadata_loading && !state.has_full_metadata {
             "Fetching uploader…"
@@ -350,6 +327,7 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
             "Unknown"
         })
         .size(12)
+        .font(FONT_SEMIBOLD)
         .color(palette::TEXT_SECONDARY)
         .into(),
     };
@@ -359,17 +337,19 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
             row![
                 text("Category")
                     .size(12)
+                    .font(FONT_SEMIBOLD)
                     .color(palette::TEXT_SECONDARY)
                     .width(Length::Fill),
                 text(category_label(wp.category))
                     .size(12)
-                    .font(FONT_MEDIUM)
+                    .font(FONT_SEMIBOLD)
                     .color(palette::TEXT_PRIMARY),
             ]
             .align_y(Alignment::Center),
             row![
                 text("Uploader")
                     .size(12)
+                    .font(FONT_SEMIBOLD)
                     .color(palette::TEXT_SECONDARY)
                     .width(Length::Fill),
                 uploader_el,
@@ -378,21 +358,32 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
             row![
                 text("Created")
                     .size(12)
+                    .font(FONT_SEMIBOLD)
                     .color(palette::TEXT_SECONDARY)
                     .width(Length::Fill),
                 text(wp.created_at.as_str())
                     .size(11)
-                    .font(FONT_MONO)
+                    .font(FONT_SEMIBOLD)
                     .color(palette::TEXT_SECONDARY),
             ]
             .align_y(Alignment::Center),
         ]
         .spacing(7),
     )
-    .padding(11)
-    .width(Length::Fill)
-    .style(bento_card_style());
-    content = content.push(info_card);
+    .padding([4, 0])
+    .width(Length::Fill);
+    content = content
+        .push(rule::horizontal(1).style(subtle_rule_style()))
+        .push(info_card);
+    if !wp.source.trim().is_empty() {
+        content = content.push(
+            text(format!("Source: {}", wp.source))
+                .size(12)
+                .font(FONT_SEMIBOLD)
+                .color(palette::TEXT_SECONDARY)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
 
     let tags_body: Element<'a, Message> = if !wp.tags.is_empty() {
         wp.tags
@@ -400,51 +391,41 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
             .fold(row![].spacing(5), |r, tag| {
                 r.push(focusable_button_with_radius(
                     Id::from(format!("inspector-tag-{}", tag.id)),
-                    button(text(format!("#{}", tag.name)).size(12).font(FONT_MEDIUM))
+                    button(text(format!("#{}", tag.name)).size(12).font(FONT_SEMIBOLD))
                         .padding([5, 8])
                         .style(pill_button_style(false)),
                     Some(Message::DetailSelectTag {
                         id: tag.id,
                         name: tag.name.clone(),
                     }),
-                    7.0,
+                    999.0,
                 ))
             })
             .wrap()
             .vertical_spacing(5)
             .into()
-    } else if let Some(error) = state.metadata_error {
-        // Metadata failed to load: say so (with Retry) rather than claiming there are no tags.
-        column![
-            text("Couldn't load full details.")
-                .size(12)
-                .font(FONT_MEDIUM)
-                .color(palette::ERROR_TEXT),
-            text(error).size(11).color(palette::TEXT_SECONDARY),
-            focusable_button_with_radius(
-                Id::new("inspector-retry-metadata"),
-                button(text("Retry").size(12).font(FONT_MEDIUM))
-                    .padding([5, 12])
-                    .style(secondary_button_style()),
-                Some(Message::InspectorRetryMetadata),
-                7.0,
-            ),
-        ]
-        .spacing(6)
-        .into()
+    } else if state.metadata_error.is_some() {
+        text("Tags unavailable.")
+            .size(12)
+            .font(FONT_SEMIBOLD)
+            .color(palette::TEXT_SECONDARY)
+            .into()
     } else if state.metadata_loading && !state.has_full_metadata {
         text("Fetching tags…")
             .size(12)
+            .font(FONT_SEMIBOLD)
             .color(palette::TEXT_SECONDARY)
             .into()
     } else if state.has_full_metadata {
         text("No tags attached.")
             .size(12)
+            .font(FONT_SEMIBOLD)
             .color(palette::TEXT_SECONDARY)
             .into()
     } else {
         text("Tags appear once details load.")
             .size(12)
+            .font(FONT_SEMIBOLD)
             .color(palette::TEXT_SECONDARY)
             .into()
     };
@@ -460,20 +441,59 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
             ]
             .spacing(8),
         )
-        .padding(11)
-        .width(Length::Fill)
-        .style(bento_card_style()),
+        .padding([4, 0])
+        .width(Length::Fill),
     );
 
-    dock(
-        container(
+    if let Some(error) = state.metadata_error {
+        content = content.push(
             column![
-                header,
-                rule::horizontal(1).style(subtle_rule_style()),
+                text("Couldn't load full details.")
+                    .size(12)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette::ERROR_TEXT),
+                text(error)
+                    .size(11)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette::TEXT_SECONDARY),
+                focusable_button_with_radius(
+                    Id::new("inspector-retry-metadata"),
+                    button(text("Retry").size(12).font(FONT_SEMIBOLD))
+                        .padding([5, 12])
+                        .style(secondary_button_style()),
+                    Some(Message::InspectorRetryMetadata),
+                    999.0
+                ),
+            ]
+            .spacing(6),
+        );
+    }
+    // Keep the button row at a stable tree index when a result appears:
+    // an in-flight Save can regain keyboard focus without jumping to the metadata.
+    let mut footer_status = column![rule::horizontal(1).style(subtle_rule_style())].spacing(5);
+    if let Some(feedback) = feedback {
+        footer_status = footer_status.push(feedback);
+    }
+    let mut footer = column![footer_status].spacing(7);
+    // The detail viewport scrolls independently; Quick Look and Save stay available below it.
+    footer = footer.push(
+        row![
+            container(quick_look_btn).width(Length::FillPortion(1)),
+            container(save_btn).width(Length::FillPortion(1)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    );
+
+    dock(inspector_panel(
+        column![
+            header,
+            rule::horizontal(1).style(subtle_rule_style()),
+            smooth(
                 scrollable(content)
                     .id(Id::new("inspector-scroll"))
                     // Reserve a gutter so the scrollbar never paints over full-width buttons,
-                    // stat cards, or end-aligned values.
+                    // fact rows or end-aligned values.
                     .direction(scrollable::Direction::Vertical(
                         scrollable::Scrollbar::new()
                             .width(INSPECTOR_SCROLLBAR_WIDTH)
@@ -481,17 +501,84 @@ pub fn view<'a>(state: InspectorViewState<'a>) -> Element<'a, Message> {
                             .spacing(INSPECTOR_SCROLLBAR_GAP),
                     ))
                     .style(slim_scrollable_style())
-                    .height(Length::Fill),
-            ]
-            .spacing(10),
-        )
-        .padding([12, 14])
-        .width(Length::Fixed(INSPECTOR_PANEL_WIDTH))
-        .height(Length::Fill)
-        .style(inspector_style(state.appearance)),
-    )
+                    .height(Length::Fill)
+            ),
+            footer,
+        ]
+        .spacing(10),
+        state.glass,
+    ))
 }
 
+fn save_label(download: &DetailDownloadView<'_>) -> String {
+    match download {
+        DetailDownloadView::PickingLocation => "Choosing location…".into(),
+        DetailDownloadView::Downloading {
+            bytes_written: 0, ..
+        } => "Saving…".into(),
+        DetailDownloadView::Downloading {
+            bytes_written,
+            total_bytes,
+            ..
+        } => {
+            let written = format_file_size(*bytes_written);
+            match total_bytes {
+                Some(total) if *total > 0 => {
+                    format!("Saving {written} / {}", format_file_size(*total))
+                }
+                _ => format!("Saving {written}"),
+            }
+        }
+        DetailDownloadView::Failed { .. } => "Try again".into(),
+        DetailDownloadView::Idle | DetailDownloadView::Saved { .. } => "Save original".into(),
+    }
+}
+
+fn save_feedback(download: &DetailDownloadView<'_>) -> Option<(String, Color)> {
+    match download {
+        DetailDownloadView::Saved {
+            path,
+            collision_renamed,
+            ..
+        } => {
+            let label = if *collision_renamed {
+                "Saved with a new name"
+            } else {
+                "Saved"
+            };
+            Some((format!("{label}: {}", path.display()), palette::SUCCESS))
+        }
+        DetailDownloadView::Failed { message, part_path } => {
+            let mut error = format!("Couldn't save. {message}");
+            if let Some(part) = part_path {
+                error.push_str(&format!("\nPartial file kept at {}", part.display()));
+            }
+            Some((error, palette::ERROR_TEXT))
+        }
+        _ => None,
+    }
+}
+
+/// The inspector floats as one glass panel; its content keeps the old padding and width.
+fn inspector_panel<'a>(
+    body: impl Into<Element<'a, Message>>,
+    ctx: GlassCtx,
+) -> Element<'a, Message> {
+    glass_panel(
+        container(body)
+            .padding([12, 14])
+            .width(Length::Fixed(INSPECTOR_PANEL_WIDTH))
+            .height(Length::Fill),
+        ctx,
+    )
+    .radius(glass::RADIUS_PANEL)
+    .large(true)
+    .shadows(glass::SHADOW_PANEL)
+    .into()
+}
+
+/// Preview card radius, concentric with the panel it sits in (`RADIUS_PANEL` minus its padding).
+const PREVIEW_RADIUS: f32 = glass::concentric_radius(glass::RADIUS_PANEL, 14.0);
 /// Visible panel width; the dock margin keeps the total within [`INSPECTOR_WIDTH`] + 16 px,
 /// which the gallery layout already reserves.
 const INSPECTOR_PANEL_WIDTH: f32 = INSPECTOR_WIDTH;
@@ -513,4 +600,38 @@ fn dock<'a>(panel: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
         })
         .height(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn inspector_feedback_distinguishes_failure_from_completion() {
+        let target = Path::new("wall (1).jpg");
+        let saving = DetailDownloadView::Downloading {
+            target,
+            bytes_written: 512,
+            total_bytes: None,
+        };
+        assert_eq!(save_label(&saving), "Saving 512 B");
+        assert!(save_feedback(&saving).is_none());
+        let failed = DetailDownloadView::Failed {
+            message: "Disk full.",
+            part_path: Some(Path::new("wall.part")),
+        };
+        assert_eq!(save_label(&failed), "Try again");
+        let error = save_feedback(&failed).unwrap().0;
+        assert!(error.contains("Disk full.") && error.contains("wall.part"));
+        let saved = DetailDownloadView::Saved {
+            path: target,
+            bytes_written: 512,
+            collision_renamed: true,
+        };
+        assert_eq!(save_label(&saved), "Save original");
+        let status = save_feedback(&saved).unwrap().0;
+        assert!(status.contains("new name") && status.contains("wall (1).jpg"));
+        assert!(save_feedback(&DetailDownloadView::Idle).is_none());
+    }
 }

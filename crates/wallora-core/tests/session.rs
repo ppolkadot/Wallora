@@ -629,6 +629,70 @@ async fn mid_session_key_revocation_bumps_generation_purges_caches_and_notifies_
 }
 
 #[tokio::test]
+async fn missing_and_invalid_credentials_revoke_the_current_scope() {
+    let server = MockServer::start().await;
+    for refresh in [false, true] {
+        for error in [
+            ProviderError::MissingCredential,
+            ProviderError::InvalidCredential,
+        ] {
+            let db = TestDb::new();
+            let storage = db.open();
+            let creds = Arc::new(InMemoryCredentialStore::new());
+            let client = test_client(&server, creds.clone());
+            let mut session = SessionManager::restore(storage.clone(), creds.clone());
+            let id = sign_in(&mut session, "alice");
+            let scope = session.scope();
+            if error == ProviderError::MissingCredential {
+                creds.delete(&id).unwrap();
+            } else {
+                creds
+                    .save(&id, &SecretString::new("invalid\nheader"))
+                    .unwrap();
+            }
+            let notice = if refresh {
+                let payload =
+                    fetch_account_refresh(&client, scope.clone(), "alice".into(), true).await;
+                assert_eq!(payload.user_settings, Err(error.clone()));
+                let RefreshOutcome::KeyRevoked(notice) = session.apply_refresh(payload) else {
+                    panic!("refresh must revoke the unavailable key");
+                };
+                notice
+            } else {
+                let result = client
+                    .wallpaper(WallpaperId::new("nsfw123"), scope.clone())
+                    .await;
+                assert_eq!(result.as_ref().unwrap_err(), &error);
+                let ScopedResponse::Revoked(notice) =
+                    session.handle_provider_result(&scope, result)
+                else {
+                    panic!("provider result must revoke the unavailable key");
+                };
+                notice
+            };
+            assert_eq!(notice.level, NoticeLevel::Error);
+            assert!(
+                notice
+                    .message
+                    .contains(if error == ProviderError::MissingCredential {
+                        "missing"
+                    } else {
+                        "invalid"
+                    })
+            );
+            assert_eq!(session.scope().kind, SessionKind::Guest);
+            assert_eq!(session.scope().generation, scope.generation + 1);
+            assert!(session.active_account().is_none());
+            assert!(session.own_collections().is_none());
+            assert!(storage.load_account_cache(&id).unwrap().is_none());
+            assert!(storage.active_account().unwrap().is_none());
+            assert!(creds.load(&id).unwrap().is_none());
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn stale_async_completions_and_stale_401_are_discarded() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -783,7 +847,8 @@ async fn logout_and_account_switch_purge_caches_bump_generation_and_keep_local_p
     let alice_id = alice_scope.account_id().cloned().unwrap();
     let alice_defaults = session.browse_defaults();
     assert_eq!(alice_defaults.per_page, 24);
-    assert_eq!(alice_defaults.purity, PurityMask::SFW_AND_SKETCHY);
+    // The account's website purity (sfw+sketchy) is read but never narrows signed-in defaults.
+    assert_eq!(alice_defaults.purity, PurityMask::ALL);
     assert_eq!(alice_defaults.categories, CategoryMask::ALL);
     assert_eq!(
         alice_defaults.resolutions,
@@ -838,6 +903,7 @@ async fn logout_and_account_switch_purge_caches_bump_generation_and_keep_local_p
     assert_eq!(switch.previous_account, Some(bob_id.clone()));
     assert!(storage.load_account_cache(&bob_id).unwrap().is_none());
     assert!(session.user_settings().is_none());
+    assert_eq!(session.browse_defaults().purity, PurityMask::ALL);
     assert!(creds.load(&bob_id).unwrap().is_some());
 
     // Refresh Alice under new scope and verify Alice's upstream defaults return.
@@ -1261,6 +1327,7 @@ fn rejected_account_cache_stays_hidden_after_restart_when_both_stores_fail() {
     assert!(reopened.user_settings().is_none());
     let scope = reopened.scope();
     assert_eq!(scope.account_id(), Some(&id));
+    assert_eq!(reopened.browse_defaults().purity, PurityMask::ALL);
     reopened.apply_refresh(AccountRefreshPayload {
         request_scope: scope,
         user_settings: Err(ProviderError::Network),
@@ -1269,6 +1336,7 @@ fn rejected_account_cache_stays_hidden_after_restart_when_both_stores_fail() {
     });
     assert!(reopened.own_collections().is_none());
     assert!(reopened.user_settings().is_none());
+    assert_eq!(reopened.browse_defaults().purity, PurityMask::ALL);
     drop(reopened);
 
     db.sql()
@@ -1516,13 +1584,19 @@ async fn settings_probe_classifies_status_independently_of_defaults() {
                 assert!(probe.user_settings.is_none());
                 assert_eq!(probe.verification, UsernameVerification::Verified);
                 session.commit_sign_in(probe).unwrap();
-                assert_eq!(session.browse_defaults(), BrowseDefaults::guest());
+                assert_eq!(
+                    session.browse_defaults(),
+                    BrowseDefaults {
+                        purity: PurityMask::ALL,
+                        ..BrowseDefaults::guest()
+                    }
+                );
                 assert!(
                     session
                         .notice()
                         .unwrap()
                         .message
-                        .contains("using Guest browse defaults")
+                        .contains("Using default browse settings")
                 );
             }
             401 => assert_eq!(result.unwrap_err(), SignInError::InvalidApiKey),
@@ -1590,6 +1664,13 @@ async fn local_vault_read_error_after_restore_never_revokes_or_sends_http() {
     let client = test_client(&server, creds.clone());
     creds.fail_load.store(true, Ordering::SeqCst);
     let scope = session.scope();
+    let failed = client
+        .wallpaper(WallpaperId::new("nsfw123"), scope.clone())
+        .await;
+    assert!(matches!(
+        session.handle_provider_result(&scope, failed),
+        ScopedResponse::Ready(Err(ProviderError::CredentialStoreUnavailable))
+    ));
     let failed = fetch_account_refresh(&client, scope.clone(), "alice".into(), true).await;
     assert_eq!(
         failed.user_settings,

@@ -8,16 +8,72 @@ pub mod settings;
 pub mod tag;
 pub mod uploader;
 
-use iced::widget::{Id, button, column, container, row, text};
+use crate::theme::FONT_SEMIBOLD;
+use iced::widget::{Id, button, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
 use wallora_core::domain::{Purity, PurityMask, SortOrder, Sorting, TopRange};
 
+use crate::icons::Icon;
 use crate::message::Message;
-use crate::theme::{FONT_MEDIUM, bento_card_style, palette, pill_button_style};
+use crate::theme::{bento_card_style, palette, pill_button_style, slim_scrollable_style};
 use crate::views::home::ALL_TOP_RANGES;
 use crate::views::search::{ALL_SORTINGS, sorting_label};
-use crate::widgets::apple_chrome::{SegmentedItem, segmented_control};
+use crate::widgets::apple_chrome::{SegmentedItem, segmented_control, toolbar_icon_button};
 use crate::widgets::focus::focusable_button_with_radius;
+use crate::widgets::gallery_grid::{GRID_PADDING, MIN_TILE_HEIGHT};
+
+/// Tallest the compact-height options drawer grows before it scrolls internally, so opening it
+/// can never squeeze the gallery away entirely.
+pub(crate) const COMPACT_OPTIONS_DRAWER_MAX: f32 = 120.0;
+/// Window width below which a short window's gallery toolbar folds secondary actions to icons.
+pub(crate) const NARROW_TOOLBAR_WIDTH: f32 = 640.0;
+/// Chrome around a Tag/Uploader drawer: the gap between the toolbar, drawer and grid.
+pub(crate) const TOOLBAR_DRAWER_CHROME: f32 = 12.0;
+/// Shortest a folded drawer shrinks to; it still shows one control row and scrolls the rest.
+const COMPACT_DRAWER_FLOOR: f32 = 48.0;
+/// Gallery height a folded drawer leaves free: the shortest tile row (tile floor plus grid
+/// padding).
+const COMPACT_DRAWER_GALLERY_RESERVE: f32 = MIN_TILE_HEIGHT + GRID_PADDING;
+
+/// Cap for a folded drawer given the window's nominal gallery-plus-drawer height and the extra
+/// chrome the route adds around it (`chrome`: gaps, card padding, extra rows). It keeps one whole
+/// (reduced) tile row below the drawer whenever the window is tall enough to allow it, and
+/// otherwise shrinks to a one-row drawer that scrolls rather than starving the gallery.
+pub(crate) fn compact_drawer_max(
+    gallery_avail_height: f32,
+    preferred_max: f32,
+    chrome: f32,
+) -> f32 {
+    (gallery_avail_height - COMPACT_DRAWER_GALLERY_RESERVE - chrome).clamp(
+        COMPACT_DRAWER_FLOOR,
+        preferred_max.max(COMPACT_DRAWER_FLOOR),
+    )
+}
+
+/// Disclosure icon button (with tooltip) that folds secondary route controls on short windows.
+pub(crate) fn compact_options_toggle<'a>(open: bool) -> Element<'a, Message> {
+    toolbar_icon_button(
+        Id::new("compact-options-toggle"),
+        Icon::Sliders,
+        if open { "Hide options" } else { "Options" },
+        open,
+        Some(Message::ToggleCompactOptions),
+    )
+}
+
+/// Bounded scrolling drawer holding the folded controls.
+pub(crate) fn compact_options_drawer<'a>(
+    body: impl Into<Element<'a, Message>>,
+    max_height: f32,
+) -> Element<'a, Message> {
+    container(crate::widgets::scroll_chain::smooth(
+        scrollable(body)
+            .style(slim_scrollable_style())
+            .height(Length::Shrink),
+    ))
+    .max_height(max_height)
+    .into()
+}
 
 pub(crate) fn top_range_label(range: TopRange) -> &'static str {
     match range {
@@ -54,11 +110,11 @@ pub(crate) fn gallery_filter_bar<'a>(props: GalleryFilterBarProps) -> Element<'a
     let mut purity_row = row![
         text("Purity")
             .size(12)
-            .font(FONT_MEDIUM)
+            .font(FONT_SEMIBOLD)
             .color(palette::TEXT_SECONDARY),
         focusable_button_with_radius(
             Id::from(format!("{prefix}-filter-purity-sfw")),
-            button(text("SFW").size(12).font(FONT_MEDIUM))
+            button(text("SFW").size(12).font(FONT_SEMIBOLD))
                 .padding([5, 11])
                 .style(pill_button_style(props.purity.sfw)),
             Some((props.on_toggle_purity)(Purity::Sfw)),
@@ -66,7 +122,7 @@ pub(crate) fn gallery_filter_bar<'a>(props: GalleryFilterBarProps) -> Element<'a
         ),
         focusable_button_with_radius(
             Id::from(format!("{prefix}-filter-purity-sketchy")),
-            button(text("Sketchy").size(12).font(FONT_MEDIUM))
+            button(text("Sketchy").size(12).font(FONT_SEMIBOLD))
                 .padding([5, 11])
                 .style(pill_button_style(props.purity.sketchy)),
             Some((props.on_toggle_purity)(Purity::Sketchy)),
@@ -74,7 +130,7 @@ pub(crate) fn gallery_filter_bar<'a>(props: GalleryFilterBarProps) -> Element<'a
         ),
         focusable_button_with_radius(
             Id::from(format!("{prefix}-filter-purity-nsfw")),
-            button(text(nsfw_label).size(12).font(FONT_MEDIUM))
+            button(text(nsfw_label).size(12).font(FONT_SEMIBOLD))
                 .padding([5, 11])
                 .style(pill_button_style(props.purity.nsfw)),
             Some((props.on_toggle_purity)(Purity::Nsfw)),
@@ -88,6 +144,7 @@ pub(crate) fn gallery_filter_bar<'a>(props: GalleryFilterBarProps) -> Element<'a
         purity_row = purity_row.push(
             text("Upstream enforces NSFW access for this session.")
                 .size(11)
+                .font(FONT_SEMIBOLD)
                 .color(palette::WARNING),
         );
     }
@@ -122,12 +179,12 @@ pub(crate) fn gallery_filter_bar<'a>(props: GalleryFilterBarProps) -> Element<'a
     let sorting_row = row![
         text("Sort")
             .size(12)
-            .font(FONT_MEDIUM)
+            .font(FONT_SEMIBOLD)
             .color(palette::TEXT_SECONDARY),
         segmented_control(sort_items, true),
         text("Order")
             .size(12)
-            .font(FONT_MEDIUM)
+            .font(FONT_SEMIBOLD)
             .color(palette::TEXT_SECONDARY),
         segmented_control(order_items, true),
     ]
@@ -152,7 +209,7 @@ pub(crate) fn gallery_filter_bar<'a>(props: GalleryFilterBarProps) -> Element<'a
         let range_row = row![
             text("Range")
                 .size(12)
-                .font(FONT_MEDIUM)
+                .font(FONT_SEMIBOLD)
                 .color(palette::TEXT_SECONDARY),
             segmented_control(range_items, true),
         ]

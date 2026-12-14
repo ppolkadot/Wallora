@@ -1,4 +1,4 @@
-use iced::widget::{Id, button, column, container, row, text};
+use iced::widget::{Id, Space, button, column, container, row, text};
 use iced::{Alignment, Color, Element, Length};
 use wallora_core::domain::{Purity, PurityMask, Wallpaper};
 use wallora_core::provider::ProviderError;
@@ -6,12 +6,14 @@ use wallora_core::services::{ProfileTagUnsupportedAction, TagMetadataStatus, Tag
 
 use crate::icons::{Icon, icon};
 use crate::message::{GalleryKind, Message, Route};
-use crate::theme::{
-    FONT_MEDIUM, FONT_MONO, FONT_SEMIBOLD, badge_chip_style, bento_card_style, card_style, palette,
-    pill_button_style, secondary_button_style,
+use crate::theme::{FONT_SEMIBOLD, ghost_icon_button_style, palette, pill_button_style};
+use crate::views::{
+    GalleryFilterBarProps, NARROW_TOOLBAR_WIDTH, compact_options_drawer, compact_options_toggle,
+    gallery_filter_bar,
 };
-use crate::views::{GalleryFilterBarProps, gallery_filter_bar};
-use crate::widgets::apple_chrome::{handoff_disclosure_row, toolbar_pill_button};
+use crate::widgets::apple_chrome::{
+    handoff_disclosure_row, toolbar_icon_button, toolbar_pill_button,
+};
 use crate::widgets::focus::{focusable_button, focusable_button_with_radius};
 use crate::widgets::gallery_grid::{self, GalleryGridView, GridMetrics};
 use crate::widgets::thumbnail::ThumbnailViewState;
@@ -25,6 +27,10 @@ where
     pub selectable_purity: PurityMask,
     pub is_guest: bool,
     pub offline_cached_visible: bool,
+    pub compact_height: bool,
+    pub compact_options_open: bool,
+    /// Tallest the folded options drawer may grow (see `views::compact_drawer_max`).
+    pub options_drawer_max: f32,
     pub scrollable_id: &'a Id,
     pub gallery_focus_id: &'a Id,
     pub retry_focus_id: &'a Id,
@@ -46,6 +52,16 @@ fn purity_display(purity: Purity) -> (&'static str, Color) {
     }
 }
 
+fn directory_link<'a>() -> Element<'a, Message> {
+    handoff_disclosure_row(
+        Id::new("tag-directory-handoff"),
+        ProfileTagUnsupportedAction::TagDirectory.title(),
+        "Browse all categories and directory sorts on Wallhaven.",
+        ProfileTagUnsupportedAction::TagDirectory.label(),
+        Message::TagOpenDirectoryHandOff,
+    )
+}
+
 pub fn view<'a, F>(state: TagViewState<'a, F>) -> Element<'a, Message>
 where
     F: Fn(&Wallpaper) -> ThumbnailViewState<'a>,
@@ -61,92 +77,127 @@ where
         },
     };
 
+    // Short narrow windows keep every toolbar action on one row: secondary actions shrink to
+    // icons (their tooltips carry the labels) instead of wrapping the bar onto a second row.
+    let icon_only_actions =
+        state.compact_height && state.metrics.window_width < NARROW_TOOLBAR_WIDTH;
+
     let mut top_bar = row![
         focusable_button_with_radius(
             Id::new("tag-back"),
             button(
                 row![
                     icon(Icon::ChevronLeft, 13.0, palette::TEXT_PRIMARY),
-                    text(state.back_label).size(12).font(FONT_MEDIUM),
+                    text(state.back_label).size(12).font(FONT_SEMIBOLD),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
             )
             .padding([7, 12])
-            .style(secondary_button_style()),
+            .style(ghost_icon_button_style(false)),
             Some(Message::TagBack),
             9.0,
         ),
         text(title)
-            .size(22)
+            .size(if state.compact_height { 19 } else { 27 })
             .font(FONT_SEMIBOLD)
             .color(palette::TEXT_PRIMARY),
-        toolbar_pill_button(
-            Id::new("tag-search-this-tag"),
-            Icon::Search,
-            "Search this tag",
-            false,
-            Some(Message::TagSearchThisTag),
-        ),
-        toolbar_pill_button(
-            Id::new("tag-refresh"),
-            Icon::Refresh,
-            "Refresh",
-            false,
-            Some(Message::GalleryRefresh(GalleryKind::Tag)),
-        ),
+        if icon_only_actions {
+            toolbar_icon_button(
+                Id::new("tag-search-this-tag"),
+                Icon::Search,
+                "Search this tag",
+                false,
+                Some(Message::TagSearchThisTag),
+            )
+        } else {
+            toolbar_pill_button(
+                Id::new("tag-search-this-tag"),
+                Icon::Search,
+                "Search this tag",
+                false,
+                Some(Message::TagSearchThisTag),
+            )
+        },
+        if state.compact_height {
+            toolbar_icon_button(
+                Id::new("tag-refresh"),
+                Icon::Refresh,
+                "Refresh",
+                false,
+                Some(Message::GalleryRefresh(GalleryKind::Tag)),
+            )
+        } else {
+            toolbar_pill_button(
+                Id::new("tag-refresh"),
+                Icon::Refresh,
+                "Refresh",
+                false,
+                Some(Message::GalleryRefresh(GalleryKind::Tag)),
+            )
+        },
     ]
     .spacing(10)
     .align_y(Alignment::Center);
 
-    if let Some(total) = state.controller.total() {
+    if state.compact_height {
+        top_bar = top_bar.push(compact_options_toggle(state.compact_options_open));
+    }
+
+    if !state.compact_height
+        && let Some(total) = state.controller.total()
+    {
         top_bar = top_bar.push(
             text(format!("{total} wallpapers"))
                 .size(12)
-                .font(FONT_MONO)
+                .font(FONT_SEMIBOLD)
                 .color(palette::TEXT_SECONDARY),
         );
     }
 
     let mut meta_col = column![].spacing(8);
     match state.controller.metadata_status() {
-        TagMetadataStatus::Idle | TagMetadataStatus::Loading => {
+        TagMetadataStatus::Idle => {}
+        TagMetadataStatus::Loading => {
             meta_col = meta_col.push(
-                text("Loading tag metadata…")
+                text("Loading tag details…")
                     .size(12)
+                    .font(FONT_SEMIBOLD)
                     .color(palette::TEXT_SECONDARY),
             );
         }
         TagMetadataStatus::Loaded(tag) => {
             let (purity_text, purity_color) = purity_display(tag.purity);
+            // The name is the headline. Only distinct, available facts belong in its byline.
             let mut details = row![
-                text(format!("Name: {}", tag.name))
+                text(purity_text)
                     .size(12)
-                    .font(FONT_MEDIUM)
-                    .color(palette::TEXT_PRIMARY),
-                text(format!("Category: {}", tag.category))
-                    .size(12)
-                    .color(palette::TEXT_SECONDARY),
-                container(
-                    text(purity_text)
-                        .size(11)
-                        .font(FONT_SEMIBOLD)
-                        .color(purity_color)
-                )
-                .padding([2, 8])
-                .style(badge_chip_style(purity_color)),
-                text(format!("Created {}", tag.created_at))
-                    .size(12)
-                    .font(FONT_MONO)
-                    .color(palette::TEXT_SECONDARY),
+                    .font(FONT_SEMIBOLD)
+                    .color(purity_color)
             ]
             .spacing(12)
             .align_y(Alignment::Center);
-
+            if !tag.category.trim().is_empty() {
+                details = details.push(
+                    text(format!("Category: {}", tag.category))
+                        .size(12)
+                        .font(FONT_SEMIBOLD)
+                        .color(palette::TEXT_SECONDARY),
+                );
+            }
+            if !tag.created_at.trim().is_empty() {
+                details = details.push(
+                    text(format!("Created {}", tag.created_at))
+                        .size(12)
+                        .font(FONT_SEMIBOLD)
+                        .color(palette::TEXT_SECONDARY),
+                );
+            }
             if !tag.alias.trim().is_empty() {
                 details = details.push(
                     text(format!("Alias: {}", tag.alias))
                         .size(12)
+                        .font(FONT_SEMIBOLD)
                         .color(palette::TEXT_SECONDARY),
                 );
             }
@@ -155,7 +206,7 @@ where
         TagMetadataStatus::Failed(err) => {
             let mut actions = row![focusable_button(
                 Id::new("tag-retry-metadata"),
-                button(text("Retry metadata").size(12).font(FONT_MEDIUM))
+                button(text("Retry metadata").size(12).font(FONT_SEMIBOLD))
                     .padding([5, 12])
                     .style(pill_button_style(false)),
                 Some(Message::TagRetryMetadata),
@@ -166,7 +217,7 @@ where
             if state.is_guest && *err == ProviderError::Unauthorized {
                 actions = actions.push(focusable_button(
                     Id::new("tag-metadata-open-account"),
-                    button(text("Open Account").size(12).font(FONT_MEDIUM))
+                    button(text("Open Account").size(12).font(FONT_SEMIBOLD))
                         .padding([5, 12])
                         .style(pill_button_style(false)),
                     Some(Message::Navigate(Route::Account)),
@@ -180,6 +231,7 @@ where
                         err.user_message()
                     ))
                     .size(12)
+                    .font(FONT_SEMIBOLD)
                     .color(palette::ERROR_TEXT),
                     actions,
                 ]
@@ -187,29 +239,6 @@ where
             );
         }
     }
-
-    meta_col = meta_col.push(handoff_disclosure_row(
-        Id::new("tag-directory-handoff"),
-        ProfileTagUnsupportedAction::TagDirectory.title(),
-        ProfileTagUnsupportedAction::TagDirectory.explanation(),
-        ProfileTagUnsupportedAction::TagDirectory.label(),
-        Message::TagOpenDirectoryHandOff,
-    ));
-
-    let meta_failed = matches!(
-        state.controller.metadata_status(),
-        TagMetadataStatus::Failed(_)
-    );
-    let meta_card = container(meta_col)
-        .padding([10, 14])
-        .width(Length::Fill)
-        .style(move |t| {
-            if meta_failed {
-                card_style(palette::ERROR_TEXT, 1.0)(t)
-            } else {
-                bento_card_style()(t)
-            }
-        });
 
     let filter_bar = gallery_filter_bar(GalleryFilterBarProps {
         prefix: "tag",
@@ -250,13 +279,47 @@ where
         thumbnail_state: state.thumbnail_state,
     });
 
+    // Both layouts keep the same slots (bar, options, grid) so the gallery's scroll and focus
+    // survive a resize between them. Short windows fold the secondary cards behind a disclosure.
+    let options: Element<'a, Message> = if state.compact_height {
+        if state.compact_options_open {
+            compact_options_drawer(
+                column![meta_col, directory_link(), filter_bar].spacing(8),
+                state.options_drawer_max,
+            )
+        } else {
+            Space::new().height(Length::Shrink).into()
+        }
+    } else {
+        column![meta_col, filter_bar].spacing(8).into()
+    };
+
+    let site_link: Element<'a, Message> = if state.compact_height {
+        Space::new().height(Length::Shrink).into()
+    } else {
+        container(directory_link())
+            .padding([4, 0])
+            .width(Length::Fill)
+            .into()
+    };
+
+    let reading_tint = || crate::theme::reading_tint_style(!state.solid_fallback);
+    let top_bar =
+        container(
+            top_bar
+                .wrap()
+                .vertical_spacing(if state.compact_height { 6 } else { 8 }),
+        )
+        .width(Length::Fill)
+        .style(reading_tint());
+    let options = container(options).style(reading_tint());
+    let site_link = container(site_link).style(reading_tint());
     column![
-        top_bar.wrap().vertical_spacing(8),
-        meta_card,
-        filter_bar,
-        grid,
+        top_bar,
+        options,
+        column![grid, site_link].height(Length::Fill)
     ]
-    .spacing(12)
+    .spacing(if state.compact_height { 6 } else { 12 })
     .width(Length::Fill)
     .height(Length::Fill)
     .into()

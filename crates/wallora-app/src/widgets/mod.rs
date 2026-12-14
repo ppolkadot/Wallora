@@ -1,6 +1,11 @@
 pub mod apple_chrome;
 pub mod aurora_shader;
+pub mod backdrop_blur;
 pub mod focus;
 pub mod gallery_grid;
+pub mod glass_shader;
+pub mod motion;
+pub mod reveal;
+pub mod scroll_chain;
 pub mod spotlight;
 pub mod thumbnail;

@@ -296,7 +296,8 @@ impl UserSettings {
             .collect()
     }
 
-    /// Projects supported upstream settings onto app-level browse defaults.
+    /// Projects supported upstream settings onto app-level browse defaults. Signed-in defaults
+    /// allow every purity; Guest defaults stay SFW-only because the API rejects NSFW without a key.
     pub fn to_browse_defaults(&self) -> BrowseDefaults {
         let thumb_size = if self.thumb_size.trim().is_empty() {
             "large".to_string()
@@ -305,7 +306,9 @@ impl UserSettings {
         };
         BrowseDefaults {
             categories: self.category_mask(),
-            purity: self.purity_mask(),
+            // A validated key unlocks every rating. The account's stored `purity` is only a
+            // website preference; Wallora starts open and the user's in-app toggles win.
+            purity: PurityMask::ALL,
             per_page: if self.per_page == 0 {
                 24
             } else {
@@ -488,7 +491,6 @@ pub struct UiPreferences {
     pub inspector_open: bool,
     pub backdrop_mode: BackdropMode,
     pub reduce_motion: Option<bool>,
-    pub macos_traffic_lights: bool,
 }
 
 impl Default for UiPreferences {
@@ -501,7 +503,6 @@ impl Default for UiPreferences {
             inspector_open: false,
             backdrop_mode: BackdropMode::Acrylic,
             reduce_motion: None,
-            macos_traffic_lights: true,
         }
     }
 }
@@ -520,7 +521,6 @@ impl UiPreferences {
             inspector_open: self.inspector_open,
             backdrop_mode: self.backdrop_mode,
             reduce_motion: self.reduce_motion,
-            macos_traffic_lights: self.macos_traffic_lights,
         }
     }
 
@@ -720,6 +720,40 @@ mod tests {
     }
 
     #[test]
+    fn profiles_saved_with_the_removed_caption_choice_still_load() {
+        let old =
+            r#"{"proxy":"System","ui":{"macos_traffic_lights":false,"ui_scale_percent":110}}"#;
+        let decoded: LocalPreferences = serde_json::from_str(old).unwrap();
+        assert_eq!(decoded.ui.ui_scale_percent, 110);
+        assert_eq!(decoded.ui.backdrop_mode, BackdropMode::Acrylic);
+    }
+
+    #[test]
+    fn new_profiles_default_to_acrylic() {
+        assert_eq!(
+            UiPreferences::default().backdrop_mode,
+            BackdropMode::Acrylic
+        );
+        assert_eq!(
+            LocalPreferences::default().ui.backdrop_mode,
+            BackdropMode::Acrylic
+        );
+    }
+
+    #[test]
+    fn signed_in_defaults_allow_every_purity_and_guest_stays_sfw() {
+        let settings: UserSettings = serde_json::from_str(
+            r#"{"thumb_size":"large","per_page":"24","purity":["sfw","sketchy"]}"#,
+        )
+        .unwrap();
+        // The raw website preference is still readable...
+        assert_eq!(settings.purity_mask(), PurityMask::SFW_AND_SKETCHY);
+        // ...but never narrows what Wallora offers a signed-in key.
+        assert_eq!(settings.to_browse_defaults().purity, PurityMask::ALL);
+        assert_eq!(BrowseDefaults::guest().purity, PurityMask::SFW_ONLY);
+    }
+
+    #[test]
     fn ui_preferences_sanitized_clamps_scale_and_tile_width() {
         let raw = UiPreferences {
             ui_scale_percent: 40,
@@ -729,7 +763,6 @@ mod tests {
             inspector_open: true,
             backdrop_mode: BackdropMode::Mica,
             reduce_motion: Some(true),
-            macos_traffic_lights: false,
         };
         let clean = raw.sanitized();
         assert_eq!(clean.ui_scale_percent, MIN_UI_SCALE_PERCENT);

@@ -8,11 +8,17 @@ cargo deny --locked list --layout crate --format json
 
 Generated from `Cargo.lock` via `cargo metadata --locked --filter-platform x86_64-pc-windows-msvc` and updated on 2026-11-30. The table uses the Windows target in `deny.toml` and includes build-time crates and dependencies of the unshipped `spikes/iced-gallery` crate, so it covers more than the installer ships. Where a crate offers several licences (`A OR B`), you may use it under any one of them. `cargo deny check` enforces the allow-list in `deny.toml` in CI.
 
-## Font
+## Bundled font: Salted Flutters Polaris
 
-| Component | Licence | Obligations when bundling |
-| --- | --- | --- |
-| Salted Flutters Polaris (ppoolar) | Salted Flutters Polaris Font License v1.0 (custom, permissive; **not MIT**) | Ship an unmodified copy as `LICENSE.txt` alongside the font files. Keep the metadata line `Salted Flutters Polaris - Created by ppoolar` in every style. Do not sell the font on its own. See `docs/decisions.md` §6. Not yet bundled in the app. |
+Wallora embeds the original Regular, Medium and Semibold OTF files from [the Polaris assets directory](crates/wallora-app/assets/polaris/). The **Salted Flutters Polaris Font License v1.0** is a custom permissive license, not MIT. Redistribution requires the unmodified license in a file named `LICENSE.txt` and the original creator metadata in each font. The fonts may not be sold on their own.
+
+- Source notice: [crates/wallora-app/assets/polaris/LICENSE.txt](crates/wallora-app/assets/polaris/LICENSE.txt).
+- MSI notice: `licenses\polaris\LICENSE.txt`, relative to the chosen Wallora installation folder. The fonts are embedded in `bin\wallora-app.exe`; the MSI does not install them system-wide.
+- The three unmodified files (Regular 3,475,088, Medium 3,667,148 and Semibold 3,693,084 bytes) total 10,835,320 bytes (10.84 MB before executable or installer compression). They match the Git blob hashes of the upstream repository `ppolkadot/Salted-Flutters-Polaris` (Regular `80dd5fd`, Medium `f181b4f`, Semibold `dd4431f`) and still carry the creator line “Salted Flutters Polaris - Created by ppoolar”. Wallora keeps the full fonts for its primary interface typeface and glyph coverage rather than subsetting or substituting them.
+
+## Patched Iced renderer
+
+The `iced_wgpu` entry in the crate inventory refers to Wallora's local patch of upstream **iced_wgpu 0.14.0 (MIT)**, selected by the workspace's `[patch.crates-io]`. Its Windows compositor changes configure the presentation surface for native backdrop support; they do not capture desktop pixels. [Patch provenance and changes](vendor/iced_wgpu/WALLORA-PATCH.md) and [original MIT notice](vendor/iced_wgpu/LICENSE) are in the source checkout. The MSI includes that notice at `licenses\iced_wgpu\LICENSE` relative to the installation folder.
 
 ## Feather icons
 
@@ -52,7 +58,7 @@ SOFTWARE.
 
 ## Rust crates
 
-435 registry crates.
+435 crate/version entries in this Windows-target inventory, including the locally patched iced_wgpu listed above. This is not a count of the full cross-platform lockfile.
 
 | Licence expression | Crates |
 | --- | ---: |
@@ -366,7 +372,7 @@ SOFTWARE.
 | serde | 1.0.229 | MIT OR Apache-2.0 |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | serde_spanned | 1.1.3 | MIT OR Apache-2.0 |
 | serde_urlencoded | 0.7.1 | MIT/Apache-2.0 |
 | sharded-slab | 0.1.7 | MIT |

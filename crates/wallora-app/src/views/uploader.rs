@@ -1,16 +1,18 @@
-use iced::widget::{Id, button, column, container, row, text};
+use iced::widget::{Id, Space, button, column, container, row, text};
 use iced::{Alignment, Element, Length};
 use wallora_core::domain::{PurityMask, Wallpaper};
 use wallora_core::services::{ProfileTagUnsupportedAction, UploaderController};
 
 use crate::icons::{Icon, icon};
 use crate::message::{GalleryKind, Message};
-use crate::theme::{
-    FONT_MEDIUM, FONT_MONO, FONT_SEMIBOLD, bento_card_style, palette, pill_button_style,
-    secondary_button_style,
+use crate::theme::{FONT_SEMIBOLD, ghost_icon_button_style, palette};
+use crate::views::{
+    GalleryFilterBarProps, NARROW_TOOLBAR_WIDTH, compact_options_drawer, compact_options_toggle,
+    gallery_filter_bar,
 };
-use crate::views::{GalleryFilterBarProps, gallery_filter_bar};
-use crate::widgets::apple_chrome::{handoff_disclosure_row, toolbar_pill_button};
+use crate::widgets::apple_chrome::{
+    handoff_disclosure_row, toolbar_icon_button, toolbar_pill_button,
+};
 use crate::widgets::focus::focusable_button_with_radius;
 use crate::widgets::gallery_grid::{self, GalleryGridView, GridMetrics};
 use crate::widgets::thumbnail::ThumbnailViewState;
@@ -24,6 +26,10 @@ where
     pub selectable_purity: PurityMask,
     pub is_guest: bool,
     pub offline_cached_visible: bool,
+    pub compact_height: bool,
+    pub compact_options_open: bool,
+    /// Tallest the folded options drawer may grow (see `views::compact_drawer_max`).
+    pub options_drawer_max: f32,
     pub scrollable_id: &'a Id,
     pub gallery_focus_id: &'a Id,
     pub retry_focus_id: &'a Id,
@@ -37,13 +43,55 @@ where
     pub thumbnail_state: F,
 }
 
+fn website_profile<'a>() -> Element<'a, Message> {
+    handoff_disclosure_row(
+        Id::new("uploader-profile-handoff"),
+        ProfileTagUnsupportedAction::UserProfileAndComments.title(),
+        "Profile details and comments are available on Wallhaven.",
+        ProfileTagUnsupportedAction::UserProfileAndComments.label(),
+        Message::UploaderOpenProfileHandOff,
+    )
+}
+
 pub fn view<'a, F>(state: UploaderViewState<'a, F>) -> Element<'a, Message>
 where
     F: Fn(&Wallpaper) -> ThumbnailViewState<'a>,
 {
-    let username = state.controller.username().unwrap_or("uploader");
-    let title = format!("@{username}");
-    let search_label = format!("Search @{username}");
+    let title = state
+        .controller
+        .username()
+        .map_or_else(|| "Uploader".to_owned(), |name| format!("@{name}"));
+    let heading = text(title)
+        .font(FONT_SEMIBOLD)
+        .color(palette::TEXT_PRIMARY)
+        .size(if state.compact_height { 19 } else { 27 });
+    let identity: Element<'a, Message> = if state.compact_height {
+        heading.into()
+    } else {
+        let byline = state.controller.total().map_or_else(
+            || "Uploaded wallpapers".to_owned(),
+            |total| {
+                format!(
+                    "{total} uploaded wallpaper{}",
+                    if total == 1 { "" } else { "s" }
+                )
+            },
+        );
+        column![
+            heading,
+            text(byline)
+                .size(12)
+                .font(FONT_SEMIBOLD)
+                .color(palette::TEXT_SECONDARY)
+        ]
+        .spacing(2)
+        .into()
+    };
+
+    // Short narrow windows keep every toolbar action on one row: secondary actions shrink to
+    // icons (their tooltips carry the labels) instead of wrapping the bar onto a second row.
+    let icon_only_actions =
+        state.compact_height && state.metrics.window_width < NARROW_TOOLBAR_WIDTH;
 
     let mut top_bar = row![
         focusable_button_with_radius(
@@ -51,72 +99,75 @@ where
             button(
                 row![
                     icon(Icon::ChevronLeft, 13.0, palette::TEXT_PRIMARY),
-                    text(state.back_label).size(12).font(FONT_MEDIUM),
+                    text(state.back_label).size(12).font(FONT_SEMIBOLD),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
             )
             .padding([7, 12])
-            .style(secondary_button_style()),
+            .style(ghost_icon_button_style(false)),
             Some(Message::UploaderBack),
             9.0,
         ),
-        text(title)
-            .size(22)
-            .font(FONT_SEMIBOLD)
-            .color(palette::TEXT_PRIMARY),
-        toolbar_pill_button(
-            Id::new("uploader-view-public-collections"),
-            Icon::Folder,
-            "View public collections",
-            false,
-            Some(Message::UploaderViewPublicCollections),
-        ),
-        focusable_button_with_radius(
-            Id::new("uploader-search-uploads"),
-            button(
-                row![
-                    icon(Icon::Search, 13.0, palette::TEXT_PRIMARY),
-                    text(search_label).size(12).font(FONT_MEDIUM),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
+        identity,
+        if icon_only_actions {
+            toolbar_icon_button(
+                Id::new("uploader-view-public-collections"),
+                Icon::Folder,
+                "View public collections",
+                false,
+                Some(Message::UploaderViewPublicCollections),
             )
-            .padding([6, 11])
-            .style(pill_button_style(false)),
-            Some(Message::UploaderSearchUploads),
-            9.0,
-        ),
-        toolbar_pill_button(
-            Id::new("uploader-refresh"),
-            Icon::Refresh,
-            "Refresh",
-            false,
-            Some(Message::GalleryRefresh(GalleryKind::Uploader)),
-        ),
+        } else {
+            toolbar_pill_button(
+                Id::new("uploader-view-public-collections"),
+                Icon::Folder,
+                "View public collections",
+                false,
+                Some(Message::UploaderViewPublicCollections),
+            )
+        },
+        if icon_only_actions {
+            toolbar_icon_button(
+                Id::new("uploader-search-uploads"),
+                Icon::Search,
+                "Search uploads",
+                false,
+                Some(Message::UploaderSearchUploads),
+            )
+        } else {
+            toolbar_pill_button(
+                Id::new("uploader-search-uploads"),
+                Icon::Search,
+                "Search uploads",
+                false,
+                Some(Message::UploaderSearchUploads),
+            )
+        },
+        if state.compact_height {
+            toolbar_icon_button(
+                Id::new("uploader-refresh"),
+                Icon::Refresh,
+                "Refresh",
+                false,
+                Some(Message::GalleryRefresh(GalleryKind::Uploader)),
+            )
+        } else {
+            toolbar_pill_button(
+                Id::new("uploader-refresh"),
+                Icon::Refresh,
+                "Refresh",
+                false,
+                Some(Message::GalleryRefresh(GalleryKind::Uploader)),
+            )
+        },
     ]
     .spacing(10)
     .align_y(Alignment::Center);
 
-    if let Some(total) = state.controller.total() {
-        top_bar = top_bar.push(
-            text(format!("{total} wallpapers"))
-                .size(12)
-                .font(FONT_MONO)
-                .color(palette::TEXT_SECONDARY),
-        );
+    if state.compact_height {
+        top_bar = top_bar.push(compact_options_toggle(state.compact_options_open));
     }
-
-    let profile_handoff_card = container(handoff_disclosure_row(
-        Id::new("uploader-profile-handoff"),
-        ProfileTagUnsupportedAction::UserProfileAndComments.title(),
-        ProfileTagUnsupportedAction::UserProfileAndComments.explanation(),
-        ProfileTagUnsupportedAction::UserProfileAndComments.label(),
-        Message::UploaderOpenProfileHandOff,
-    ))
-    .padding(2)
-    .width(Length::Fill)
-    .style(bento_card_style());
 
     let filter_bar = gallery_filter_bar(GalleryFilterBarProps {
         prefix: "uploader",
@@ -157,13 +208,47 @@ where
         thumbnail_state: state.thumbnail_state,
     });
 
+    // Both layouts keep the same slots (bar, options, grid) so the gallery's scroll and focus
+    // survive a resize between them. Short windows fold the secondary cards behind a disclosure.
+    let options: Element<'a, Message> = if state.compact_height {
+        if state.compact_options_open {
+            compact_options_drawer(
+                column![website_profile(), filter_bar].spacing(8),
+                state.options_drawer_max,
+            )
+        } else {
+            Space::new().height(Length::Shrink).into()
+        }
+    } else {
+        filter_bar
+    };
+
+    let site_link: Element<'a, Message> = if state.compact_height {
+        Space::new().height(Length::Shrink).into()
+    } else {
+        container(website_profile())
+            .padding([4, 0])
+            .width(Length::Fill)
+            .into()
+    };
+
+    let reading_tint = || crate::theme::reading_tint_style(!state.solid_fallback);
+    let top_bar =
+        container(
+            top_bar
+                .wrap()
+                .vertical_spacing(if state.compact_height { 6 } else { 8 }),
+        )
+        .width(Length::Fill)
+        .style(reading_tint());
+    let options = container(options).style(reading_tint());
+    let site_link = container(site_link).style(reading_tint());
     column![
-        top_bar.wrap().vertical_spacing(8),
-        profile_handoff_card,
-        filter_bar,
-        grid,
+        top_bar,
+        options,
+        column![grid, site_link].height(Length::Fill)
     ]
-    .spacing(12)
+    .spacing(if state.compact_height { 6 } else { 12 })
     .width(Length::Fill)
     .height(Length::Fill)
     .into()

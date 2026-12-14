@@ -28,7 +28,7 @@ Updated 2026-11-25. Tasks 5–6c landed in `main` at `7a33d3d`, on top of Task 4
 
 - Sign-in checks the API key and username separately. The keyed settings and own-collection requests succeed. The supplied username's lookup returns 404, both public (2026-11-19) and keyed (2026-11-23), so its identity remains inconclusive. The app can show the keyed own-collection list for an unverified username, but own collection *items* stay gated until the username is `verified`. [API evidence](api-capabilities.md#favorites-mapping-follow-up-2026-11-23)
 - Favorites mapping: the API lists one private collection labelled `Default` with 2 items, stable across two reads. The website label, empty state and id stability after a favorite change are not yet observed, so the mapping stays `unresolved` and no collection is labelled "Favorites".
-- An upstream 401 retires the active session and clears private views. If both SQLite and Credential Manager reject cleanup, account metadata and a key can survive restart. Private settings and collections stay hidden until a fresh response arrives for the current scope.
+- An upstream 401 or a missing or invalid saved key retires the active session and clears private views. If both SQLite and Credential Manager reject cleanup, account metadata and a key can survive restart. Private settings and collections stay hidden until a fresh response arrives for the current scope.
 
 ## Verification
 
@@ -48,5 +48,5 @@ Updated 2026-11-25. Tasks 5–6c landed in `main` at `7a33d3d`, on top of Task 4
 
 - **Signed-in Wallhaven walkthrough** (needs the owner's browser session; still blocked as of 2026-11-25): record the website's Favorites label and empty state, the real username, AI-art and Hot visibility, profile, settings and upload controls. The favorite add/remove stability test changes the account and needs explicit owner action. [Parity matrix](parity-matrix.md#outstanding-signed-in-checks)
 - **Task 7 (v1.0 release gate):** the full row-by-row manual parity walkthrough, guest and account, at DPI 100/150/200% with a keyboard-only run, plus connectivity-loss and rate-limit recovery; interactive MSI install, upgrade and uninstall checks; signing status; and the final release label. These are not complete. Windows 10 stays unverified and must be documented as such. Owner actions needed are listed in the [evidence ledger](release-gate-evidence.md#owner-actions-needed). One byte-equivalence sample (SFW `3l5xev`) passed on 2026-11-25.
-- Bundling the font requires copying its `LICENSE.txt` next to it (see `THIRD_PARTY.md`). It is not bundled yet.
+- Wallora embeds Salted Flutters Polaris. The MSI ships its original `LICENSE.txt` under `licenses\polaris`. See [third-party notices](../THIRD_PARTY.md).
 - Under owner-approved option A, Wallora 1.0 means *complete for supported routes*, with documented gaps and applicable `Open on wallhaven.cc` hand-offs. Phase B starts after the Task 7 release gate passes. [Owner decision](decisions.md#3-parity-scope-checkpoint--task-1e)

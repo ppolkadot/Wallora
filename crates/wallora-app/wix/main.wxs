@@ -151,6 +151,24 @@
                             Source='THIRD_PARTY.md'
                             KeyPath='yes'/>
                     </Component>
+                    <Directory Id='WalloraLicensesFolder' Name='licenses'>
+                        <Directory Id='PolarisLicensesFolder' Name='polaris'>
+                            <Component Id='PolarisFontLicense' Guid='*'>
+                                <File Id='PolarisLicenseFile' Name='LICENSE.txt'
+                                    DiskId='1'
+                                    Source='crates\wallora-app\assets\polaris\LICENSE.txt'
+                                    KeyPath='yes'/>
+                            </Component>
+                        </Directory>
+                        <Directory Id='IcedWgpuLicensesFolder' Name='iced_wgpu'>
+                            <Component Id='IcedWgpuLicense' Guid='*'>
+                                <File Id='IcedWgpuLicenseFile' Name='LICENSE'
+                                    DiskId='1'
+                                    Source='vendor\iced_wgpu\LICENSE'
+                                    KeyPath='yes'/>
+                            </Component>
+                        </Directory>
+                    </Directory>
                     <Component Id='ShortcutPreferences' Guid='C904F1E6-6D3A-4180-BC5F-3E709D0F4123'>
                         <RegistryValue Root='HKCU'
                             Key='Software\ppolkadot\Wallora'
@@ -231,6 +249,8 @@
             Absent='disallow'>
             <ComponentRef Id='License'/>
             <ComponentRef Id='ThirdPartyNotices'/>
+            <ComponentRef Id='PolarisFontLicense'/>
+            <ComponentRef Id='IcedWgpuLicense'/>
             <ComponentRef Id='ShortcutPreferences'/>
             <ComponentRef Id='binary0'/>
             <ComponentRef Id='StartMenuShortcut'/>

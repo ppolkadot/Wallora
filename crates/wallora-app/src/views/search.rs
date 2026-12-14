@@ -1,4 +1,4 @@
-use iced::widget::{Id, button, column, container, row, scrollable, text, text_input};
+use iced::widget::{Id, button, column, container, row, rule, scrollable, text, text_input};
 use iced::{Alignment, Border, Color, Element, Length};
 use wallora_core::domain::{
     AspectRatio, Category, Dimensions, Purity, PurityMask, SortOrder, Sorting, TopRange, Wallpaper,
@@ -9,9 +9,9 @@ use wallora_core::services::{DiscoveryController, DiscoveryFilters, UnsupportedF
 use crate::icons::{Icon, icon};
 use crate::message::{GalleryKind, Message};
 use crate::theme::{
-    FONT_MEDIUM, FONT_MONO, FONT_SEMIBOLD, bento_card_style, floating_sheet_style, input_style,
-    palette, pill_button_style, primary_button_style, secondary_button_style,
-    slim_scrollable_style,
+    FONT_MEDIUM, FONT_SEMIBOLD, bento_card_style, floating_sheet_style, glass, input_style,
+    is_high_contrast, palette, pill_button_style, primary_button_style, secondary_button_style,
+    slim_scrollable_style, subtle_rule_style,
 };
 use crate::views::home::ALL_TOP_RANGES;
 use crate::views::top_range_label;
@@ -21,6 +21,7 @@ use crate::widgets::apple_chrome::{
 use crate::widgets::aurora_shader::parse_hex_color;
 use crate::widgets::focus::{FocusRing, focusable_button_with_radius};
 use crate::widgets::gallery_grid::{self, GalleryGridView, GridMetrics};
+use crate::widgets::scroll_chain::smooth;
 use crate::widgets::thumbnail::ThumbnailViewState;
 
 pub const ALL_SORTINGS: [Sorting; 6] = [
@@ -257,6 +258,10 @@ where
     pub compact_width: bool,
     pub compact_height: bool,
     pub similarity_handoff_id: Option<&'a WallpaperId>,
+    /// Applied filters differ from the session defaults, so "Clear filters" has work to do.
+    pub filters_modified: bool,
+    /// Why the typed advanced filters were not applied, shown beside the query.
+    pub filter_error: Option<&'a str>,
     pub controller: &'a DiscoveryController,
     pub scrollable_id: &'a Id,
     pub gallery_focus_id: &'a Id,
@@ -317,15 +322,54 @@ fn active_filter_chip<'a>(
         );
     }
     inner = inner
-        .push(text(label).size(12).font(FONT_MEDIUM))
+        .push(text(label).size(12).font(FONT_SEMIBOLD))
         .push(icon(Icon::Close, 10.0, palette::TEXT_SECONDARY));
 
     focusable_button_with_radius(
         id,
         button(inner).padding([5, 9]).style(pill_button_style(true)),
         Some(on_remove),
-        999.0,
+        glass::RADIUS_CONTROL,
     )
+}
+
+/// Reserves the same mark slot in both states. Selection does not depend on a subtle tint;
+/// both text marks inherit the button's actual foreground on High Contrast hover/press.
+fn category_chip<'a>(
+    id: Id,
+    label: &'static str,
+    selected: bool,
+    item: Category,
+) -> Element<'a, Message> {
+    let mark = text(if selected { "\u{2713}" } else { "" })
+        .size(12)
+        .font(FONT_SEMIBOLD)
+        .width(11);
+    focusable_button_with_radius(
+        id,
+        button(
+            row![mark, text(label).size(12).font(FONT_SEMIBOLD)]
+                .spacing(3)
+                .align_y(Alignment::Center),
+        )
+        .padding([5, 8])
+        .style(pill_button_style(selected)),
+        Some(Message::SearchToggleCategory(item)),
+        glass::RADIUS_CONTROL,
+    )
+}
+
+// Reset is always available in the same tab order, but only paints a capsule on interaction.
+// The native High Contrast fallback deliberately retains a visible edge.
+fn quiet_reset(theme: &iced::Theme, status: button::Status) -> button::Style {
+    let mut style = secondary_button_style()(theme, status);
+    if !is_high_contrast(theme) && matches!(status, button::Status::Active) {
+        style.background = None;
+        style.border.width = 0.0;
+        style.shadow = Default::default();
+        style.text_color = palette::TEXT_SECONDARY;
+    }
+    style
 }
 
 pub fn view<'a, F>(state: SearchViewState<'a, F>) -> Element<'a, Message>
@@ -342,82 +386,108 @@ where
         "Filters".to_string()
     };
 
-    let query_box = container(
-        row![
-            icon(Icon::Search, 14.0, palette::TEXT_SECONDARY),
-            FocusRing::observe_child(
-                text_input(
-                    "Search tags, -exclude, +require, @user, id:N, type:png, like:ID",
-                    state.query_input,
-                )
-                .id(state.input_ids.query.clone())
-                .on_input(Message::SearchQueryChanged)
-                .on_submit(Message::SearchSubmit)
-                .style(input_style())
-                .padding([7, 10])
-                .width(Length::Fill),
-            ),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+    // The search entry is the main object, not one field in a row of equally prominent pills.
+    // Keep a single compact rail at extreme height; wide desktops have a separate query well.
+    let narrow = state.metrics.avail_width < 620.0;
+    let tight = narrow || state.compact_height;
+    let field = FocusRing::observe_child(
+        text_input("Tags, @username or id:123", state.query_input)
+            .id(state.input_ids.query.clone())
+            .on_input(Message::SearchQueryChanged)
+            .on_submit(Message::SearchSubmit)
+            .style(input_style())
+            .padding([if tight { 7 } else { 10 }, 10])
+            .width(Length::Fill),
+    );
+    let submit = FocusRing::new(
+        state.search_button_id.clone(),
+        button(text("Search").size(13).font(FONT_SEMIBOLD))
+            .padding([8, if tight { 10 } else { 16 }])
+            .on_press(Message::SearchSubmit)
+            .style(primary_button_style()),
     )
-    .width(Length::Fill);
-
-    let mut search_bar = row![
-        text("Search")
-            .size(if state.compact_height { 19 } else { 22 })
-            .font(FONT_SEMIBOLD)
-            .color(palette::TEXT_PRIMARY),
-        query_box,
-        FocusRing::new(
-            state.search_button_id.clone(),
-            button(text("Search").size(13).font(FONT_SEMIBOLD))
-                .padding([8, 16])
-                .on_press(Message::SearchSubmit)
-                .style(primary_button_style()),
+    .on_activate(Message::SearchSubmit)
+    .radius(glass::RADIUS_CONTROL);
+    let reset = FocusRing::new(
+        state.clear_button_id.clone(),
+        button(text("Reset search").size(12).font(FONT_SEMIBOLD))
+            .padding([8, if tight { 6 } else { 10 }])
+            .on_press(Message::SearchClear)
+            .style(quiet_reset),
+    )
+    .on_activate(Message::SearchClear)
+    .radius(glass::RADIUS_CONTROL);
+    let filters_button = FocusRing::new(
+        state.filters_button_id.clone(),
+        button(
+            row![
+                icon(Icon::Sliders, 13.0, palette::TEXT_PRIMARY),
+                text(filters_label).size(13).font(FONT_MEDIUM),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
         )
-        .on_activate(Message::SearchSubmit),
-        FocusRing::new(
-            state.clear_button_id.clone(),
-            button(text("Clear").size(13).font(FONT_MEDIUM))
-                .padding([8, 14])
-                .on_press(Message::SearchClear)
-                .style(secondary_button_style()),
-        )
-        .on_activate(Message::SearchClear),
-        FocusRing::new(
-            state.filters_button_id.clone(),
-            button(
-                row![
-                    icon(Icon::Sliders, 13.0, palette::TEXT_PRIMARY),
-                    text(filters_label).size(13).font(FONT_MEDIUM),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([8, 14])
-            .on_press(Message::SearchToggleFiltersPanel)
-            .style(pill_button_style(state.filters_expanded || adv_count > 0)),
-        )
-        .on_activate(Message::SearchToggleFiltersPanel),
-    ]
-    .spacing(if state.compact_width { 8 } else { 10 })
-    .align_y(Alignment::Center);
-
+        .padding([8, if tight { 6 } else { 10 }])
+        .on_press(Message::SearchToggleFiltersPanel)
+        .style(pill_button_style(state.filters_expanded || adv_count > 0)),
+    )
+    .on_activate(Message::SearchToggleFiltersPanel)
+    .radius(glass::RADIUS_CONTROL);
+    let mut secondary = row![reset, filters_button]
+        .spacing(6)
+        .align_y(Alignment::Center);
     if filters.sorting == Some(Sorting::Random) {
-        search_bar = search_bar.push(toolbar_pill_button(
+        secondary = secondary.push(toolbar_pill_button(
             Id::new("search-new-random"),
             Icon::Shuffle,
-            "New Random",
+            "Shuffle",
             false,
             Some(Message::GalleryRefresh(GalleryKind::Search)),
         ));
     }
-
-    let mut top = column![search_bar.wrap().vertical_spacing(6)].spacing(8);
+    // Finder-style source toolbar. The field itself is the input surface; it does not need
+    // another glass panel around it. A populated query remains visible after submission.
+    let input_and_action = row![field, submit]
+        .spacing(5)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    let inline_facets = !state.compact_width && !state.compact_height;
+    let mut top = column![].spacing(if tight { 4 } else { 8 });
+    if !state.compact_height && state.metrics.avail_width >= 700.0 {
+        top = top.push(
+            row![
+                text("Search Wallhaven")
+                    .size(21)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette::TEXT_PRIMARY),
+                input_and_action,
+                secondary
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+    } else if state.metrics.avail_width >= 435.0 {
+        top = top.push(
+            row![input_and_action, secondary]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        );
+    } else {
+        top = top
+            .push(input_and_action)
+            .push(secondary.wrap().vertical_spacing(4));
+    }
+    if let Some(error) = state.filter_error {
+        top = top.push(
+            text(error)
+                .size(12)
+                .font(FONT_SEMIBOLD)
+                .color(palette::ERROR_TEXT),
+        );
+    }
 
     // Keep Category and Sort pills inline when viewport has sufficient width without crowding.
-    if !state.compact_width && !state.compact_height {
+    if inline_facets {
         let sort_segmented = segmented_control(
             vec![
                 SegmentedItem {
@@ -453,38 +523,53 @@ where
             true,
         );
 
-        let quick_pills = row![
-            focusable_button_with_radius(
-                Id::new("search-inline-cat-general"),
-                button(text("General").size(12).font(FONT_MEDIUM))
-                    .padding([5, 11])
-                    .style(pill_button_style(filters.categories.general)),
-                Some(Message::SearchToggleCategory(Category::General)),
-                8.0,
-            ),
-            focusable_button_with_radius(
-                Id::new("search-inline-cat-anime"),
-                button(text("Anime").size(12).font(FONT_MEDIUM))
-                    .padding([5, 11])
-                    .style(pill_button_style(filters.categories.anime)),
-                Some(Message::SearchToggleCategory(Category::Anime)),
-                8.0,
-            ),
-            focusable_button_with_radius(
-                Id::new("search-inline-cat-people"),
-                button(text("People").size(12).font(FONT_MEDIUM))
-                    .padding([5, 11])
-                    .style(pill_button_style(filters.categories.people)),
-                Some(Message::SearchToggleCategory(Category::People)),
-                8.0,
-            ),
-            sort_segmented,
+        let mut categories = row![
+            text("Category")
+                .size(12)
+                .font(FONT_SEMIBOLD)
+                .color(palette::TEXT_SECONDARY)
         ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .wrap()
-        .vertical_spacing(6);
-        top = top.push(quick_pills);
+        .spacing(4)
+        .align_y(Alignment::Center);
+        for (id, label, active, category) in [
+            (
+                "search-inline-cat-general",
+                "General",
+                filters.categories.general,
+                Category::General,
+            ),
+            (
+                "search-inline-cat-anime",
+                "Anime",
+                filters.categories.anime,
+                Category::Anime,
+            ),
+            (
+                "search-inline-cat-people",
+                "People",
+                filters.categories.people,
+                Category::People,
+            ),
+        ] {
+            categories = categories.push(category_chip(Id::new(id), label, active, category));
+        }
+        let sorts = row![
+            text("Sort by")
+                .size(12)
+                .font(FONT_SEMIBOLD)
+                .color(palette::TEXT_SECONDARY),
+            sort_segmented
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        let quick_pills = row![categories, sorts]
+            .spacing(16)
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(5);
+        top = top
+            .push(quick_pills)
+            .push(rule::horizontal(1).style(subtle_rule_style()));
     }
 
     let mut active_chips: Vec<Element<'a, Message>> = Vec::new();
@@ -523,27 +608,13 @@ where
         ));
     }
 
-    let mut status_row = row![].spacing(6).align_y(Alignment::Center);
+    // Only actual selections earn a summary row. The grid footer owns the loaded/total count.
     if !active_chips.is_empty() {
+        let mut chips = row![].spacing(6).align_y(Alignment::Center);
         for chip in active_chips {
-            status_row = status_row.push(chip);
+            chips = chips.push(chip);
         }
-    }
-    if let Some(total) = state.controller.total() {
-        status_row = status_row.push(
-            text(format!("{total} matching wallpapers"))
-                .size(12)
-                .font(FONT_MONO)
-                .color(palette::TEXT_SECONDARY),
-        );
-    }
-    if filters.atleast.is_some()
-        || !filters.resolutions.is_empty()
-        || !filters.ratios.is_empty()
-        || filters.colors.is_some()
-        || state.controller.total().is_some()
-    {
-        top = top.push(status_row.wrap().vertical_spacing(6));
+        top = top.push(chips.wrap().vertical_spacing(6));
     }
 
     let grid = gallery_grid::view(GalleryGridView {
@@ -564,14 +635,17 @@ where
         tile_fit_cover: state.tile_fit_cover,
         always_show_meta: state.always_show_meta,
         solid_fallback: state.solid_fallback,
-        empty_message: "No wallpapers matched your query and filters.",
+        empty_message: "No wallpapers match",
         show_account_shortcut_on_unauthorized: state.is_guest,
         offline_cached_visible: state.offline_cached_visible,
         similarity_handoff_id: state.similarity_handoff_id,
-        show_clear_filters: true,
+        show_clear_filters: state.filters_modified,
         thumbnail_state: state.thumbnail_state,
     });
 
+    let top = container(top)
+        .width(Length::Fill)
+        .style(crate::theme::reading_tint_style(!state.solid_fallback));
     column![top, grid]
         .spacing(12)
         .width(Length::Fill)
@@ -599,31 +673,25 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
     let category_row = row![
         text("Categories")
             .size(12)
-            .font(FONT_MEDIUM)
+            .font(FONT_SEMIBOLD)
             .color(palette::TEXT_SECONDARY),
-        focusable_button_with_radius(
+        category_chip(
             Id::new("search-modal-cat-general"),
-            button(text("General").size(12).font(FONT_MEDIUM))
-                .padding([6, 12])
-                .style(pill_button_style(filters.categories.general)),
-            Some(Message::SearchToggleCategory(Category::General)),
-            8.0,
+            "General",
+            filters.categories.general,
+            Category::General
         ),
-        focusable_button_with_radius(
+        category_chip(
             Id::new("search-modal-cat-anime"),
-            button(text("Anime").size(12).font(FONT_MEDIUM))
-                .padding([6, 12])
-                .style(pill_button_style(filters.categories.anime)),
-            Some(Message::SearchToggleCategory(Category::Anime)),
-            8.0,
+            "Anime",
+            filters.categories.anime,
+            Category::Anime
         ),
-        focusable_button_with_radius(
+        category_chip(
             Id::new("search-modal-cat-people"),
-            button(text("People").size(12).font(FONT_MEDIUM))
-                .padding([6, 12])
-                .style(pill_button_style(filters.categories.people)),
-            Some(Message::SearchToggleCategory(Category::People)),
-            8.0,
+            "People",
+            filters.categories.people,
+            Category::People
         ),
     ]
     .spacing(6)
@@ -637,33 +705,33 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
         "NSFW (key)"
     };
     let mut purity_row = row![
-        text("Purity")
+        text("Content rating")
             .size(12)
-            .font(FONT_MEDIUM)
+            .font(FONT_SEMIBOLD)
             .color(palette::TEXT_SECONDARY),
         focusable_button_with_radius(
             Id::new("search-modal-purity-sfw"),
-            button(text("SFW").size(12).font(FONT_MEDIUM))
+            button(text("SFW").size(12).font(FONT_SEMIBOLD))
                 .padding([6, 12])
                 .style(pill_button_style(filters.purity.sfw)),
             Some(Message::SearchTogglePurity(Purity::Sfw)),
-            8.0,
+            glass::RADIUS_CONTROL,
         ),
         focusable_button_with_radius(
             Id::new("search-modal-purity-sketchy"),
-            button(text("Sketchy").size(12).font(FONT_MEDIUM))
+            button(text("Sketchy").size(12).font(FONT_SEMIBOLD))
                 .padding([6, 12])
                 .style(pill_button_style(filters.purity.sketchy)),
             Some(Message::SearchTogglePurity(Purity::Sketchy)),
-            8.0,
+            glass::RADIUS_CONTROL,
         ),
         focusable_button_with_radius(
             Id::new("search-modal-purity-nsfw"),
-            button(text(nsfw_label).size(12).font(FONT_MEDIUM))
+            button(text(nsfw_label).size(12).font(FONT_SEMIBOLD))
                 .padding([6, 12])
                 .style(pill_button_style(filters.purity.nsfw)),
             Some(Message::SearchTogglePurity(Purity::Nsfw)),
-            8.0,
+            glass::RADIUS_CONTROL,
         ),
     ]
     .spacing(6)
@@ -671,8 +739,9 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
 
     if filters.purity.nsfw && !state.selectable_purity.nsfw {
         purity_row = purity_row.push(
-            text("Upstream enforces NSFW access for this session.")
+            text("NSFW is unavailable for this Wallhaven session.")
                 .size(11)
+                .font(FONT_SEMIBOLD)
                 .color(palette::WARNING),
         );
     }
@@ -707,7 +776,7 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
     let sorting_row = row![
         text("Sort")
             .size(12)
-            .font(FONT_MEDIUM)
+            .font(FONT_SEMIBOLD)
             .color(palette::TEXT_SECONDARY),
         segmented_control(sort_items, true),
         segmented_control(order_items, true),
@@ -718,38 +787,38 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
     .vertical_spacing(6);
 
     let status_note = if draft_modified {
-        text("Unapplied draft changes — Apply to search or Cancel to keep current filters.")
+        text("Not applied. Apply to update results, or cancel to keep them.")
             .size(12)
+            .font(FONT_SEMIBOLD)
             .color(palette::WARNING)
     } else {
-        text("Showing currently applied filters.")
+        text("These filters are applied to your results.")
             .size(12)
+            .font(FONT_SEMIBOLD)
             .color(palette::TEXT_SECONDARY)
     };
 
     let filter_header = column![
         row![
-            text("Search Filters")
+            text("Search filters")
                 .size(18)
                 .font(FONT_SEMIBOLD)
                 .color(palette::TEXT_PRIMARY)
                 .width(Length::Fill),
             FocusRing::new(
                 state.close_focus_id.clone(),
-                button(text("Close").size(12).font(FONT_MEDIUM))
+                button(text("Close").size(12).font(FONT_SEMIBOLD))
                     .padding([6, 12])
                     .on_press(Message::DismissOverlay)
                     .style(pill_button_style(false)),
             )
-            .on_activate(Message::DismissOverlay),
+            .on_activate(Message::DismissOverlay)
+            .radius(glass::RADIUS_CONTROL),
         ]
         .spacing(12)
         .align_y(Alignment::Center),
         status_note,
-        container(column![category_row, purity_row, sorting_row].spacing(8))
-            .padding(12)
-            .width(Length::Fill)
-            .style(bento_card_style()),
+        column![category_row, purity_row, sorting_row].spacing(8),
     ]
     .spacing(12);
 
@@ -776,7 +845,7 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
         let range_row = row![
             text("Toplist range")
                 .size(12)
-                .font(FONT_MEDIUM)
+                .font(FONT_SEMIBOLD)
                 .color(palette::TEXT_SECONDARY),
             segmented_control(range_items, true),
         ]
@@ -793,7 +862,7 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
         row![
             text("Resolutions")
                 .size(12)
-                .font(FONT_MEDIUM)
+                .font(FONT_SEMIBOLD)
                 .color(palette::TEXT_SECONDARY)
         ]
         .spacing(6),
@@ -804,11 +873,11 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
                 .any(|part| part.trim().eq_ignore_ascii_case(val));
             r.push(focusable_button_with_radius(
                 Id::from(format!("search-preset-res-{val}")),
-                button(text(label).size(12).font(FONT_MEDIUM))
+                button(text(label).size(12).font(FONT_SEMIBOLD))
                     .padding([5, 9])
                     .style(pill_button_style(active)),
                 Some(Message::SearchPresetResolution(val.to_string())),
-                8.0,
+                glass::RADIUS_CONTROL,
             ))
         },
     );
@@ -817,7 +886,7 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
         row![
             text("Ratios")
                 .size(12)
-                .font(FONT_MEDIUM)
+                .font(FONT_SEMIBOLD)
                 .color(palette::TEXT_SECONDARY)
         ]
         .spacing(6),
@@ -828,11 +897,11 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
                 .any(|part| part.trim().eq_ignore_ascii_case(val));
             r.push(focusable_button_with_radius(
                 Id::from(format!("search-preset-ratio-{val}")),
-                button(text(label).size(12).font(FONT_MEDIUM))
+                button(text(label).size(12).font(FONT_SEMIBOLD))
                     .padding([5, 9])
                     .style(pill_button_style(active)),
                 Some(Message::SearchPresetRatio(val.to_string())),
-                8.0,
+                glass::RADIUS_CONTROL,
             ))
         },
     );
@@ -868,14 +937,17 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
                 Id::from(format!("search-preset-color-{idx}")),
                 button(swatch).padding(2).style(pill_button_style(active)),
                 Some(Message::SearchPresetColor(hex.to_string())),
-                7.0,
+                glass::RADIUS_CONTROL,
             ))
         })
         .wrap()
         .vertical_spacing(5);
 
     let inputs_row = row![
-        text("At least").size(12).color(palette::TEXT_SECONDARY),
+        text("At least")
+            .size(12)
+            .font(FONT_SEMIBOLD)
+            .color(palette::TEXT_SECONDARY),
         FocusRing::observe_child(
             text_input("1920x1080", &draft.atleast_input)
                 .id(state.input_ids.atleast.clone())
@@ -885,7 +957,10 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
                 .padding(6)
                 .width(Length::Fixed(108.0)),
         ),
-        text("Exact res").size(12).color(palette::TEXT_SECONDARY),
+        text("Exact size")
+            .size(12)
+            .font(FONT_SEMIBOLD)
+            .color(palette::TEXT_SECONDARY),
         FocusRing::observe_child(
             text_input("1920x1080,2560x1440", &draft.resolutions_input)
                 .id(state.input_ids.resolutions.clone())
@@ -895,7 +970,10 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
                 .padding(6)
                 .width(Length::Fixed(170.0)),
         ),
-        text("Ratios").size(12).color(palette::TEXT_SECONDARY),
+        text("Ratios")
+            .size(12)
+            .font(FONT_SEMIBOLD)
+            .color(palette::TEXT_SECONDARY),
         FocusRing::observe_child(
             text_input("16x9,21x9", &draft.ratios_input)
                 .id(state.input_ids.ratios.clone())
@@ -905,7 +983,10 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
                 .padding(6)
                 .width(Length::Fixed(116.0)),
         ),
-        text("Color").size(12).color(palette::TEXT_SECONDARY),
+        text("Color")
+            .size(12)
+            .font(FONT_SEMIBOLD)
+            .color(palette::TEXT_SECONDARY),
         FocusRing::observe_child(
             text_input("#336699", &draft.colors_input)
                 .id(state.input_ids.colors.clone())
@@ -932,9 +1013,9 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
                 .wrap()
                 .vertical_spacing(6),
             inputs_row,
-            text("Color Swatches")
+            text("Colors")
                 .size(12)
-                .font(FONT_MEDIUM)
+                .font(FONT_SEMIBOLD)
                 .color(palette::TEXT_SECONDARY),
             color_swatches,
         ]
@@ -945,7 +1026,13 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
     .style(bento_card_style());
 
     let error = if let Some(error) = draft.error.as_deref() {
-        with_gap(text(error).size(12).color(palette::ERROR_TEXT).into())
+        with_gap(
+            text(error)
+                .size(12)
+                .font(FONT_SEMIBOLD)
+                .color(palette::ERROR_TEXT)
+                .into(),
+        )
     } else {
         iced::widget::Space::new().into()
     };
@@ -967,15 +1054,17 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
                 .on_press(Message::SearchSubmit)
                 .style(primary_button_style()),
         )
-        .on_activate(Message::SearchSubmit),
+        .on_activate(Message::SearchSubmit)
+        .radius(glass::RADIUS_CONTROL),
         FocusRing::new(
             state.clear_focus_id.clone(),
-            button(text("Clear").size(13).font(FONT_MEDIUM))
+            button(text("Reset draft").size(13).font(FONT_MEDIUM))
                 .padding([8, 14])
                 .on_press(Message::SearchClear)
-                .style(secondary_button_style()),
+                .style(quiet_reset),
         )
-        .on_activate(Message::SearchClear),
+        .on_activate(Message::SearchClear)
+        .radius(glass::RADIUS_CONTROL),
         FocusRing::new(
             state.cancel_focus_id.clone(),
             button(text("Cancel").size(13).font(FONT_MEDIUM))
@@ -983,7 +1072,8 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
                 .on_press(Message::DismissOverlay)
                 .style(secondary_button_style()),
         )
-        .on_activate(Message::DismissOverlay),
+        .on_activate(Message::DismissOverlay)
+        .radius(glass::RADIUS_CONTROL),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -992,6 +1082,15 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
         filter_header,
         toplist_range,
         with_gap(advanced_fields.into()),
+        with_gap(
+            text(
+                "Search tips: +tag to require, -tag to exclude, @user, id:N, type:png or like:ID."
+            )
+            .size(12)
+            .font(FONT_SEMIBOLD)
+            .color(palette::TEXT_SECONDARY)
+            .into()
+        ),
         error,
         with_gap(ai_handoff),
         with_gap(footer_actions.into()),
@@ -1002,11 +1101,11 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
     } else {
         Length::Fixed(680.0)
     };
-    container(
+    container(smooth(
         scrollable(filter_col)
             .style(slim_scrollable_style())
             .height(Length::Shrink),
-    )
+    ))
     .padding(20)
     .width(sheet_width)
     .style(floating_sheet_style())
@@ -1069,5 +1168,26 @@ mod tests {
         );
         assert!(parse_color_input("3366a").is_err());
         assert!(parse_color_input("#zzzzzz").is_err());
+    }
+}
+
+#[cfg(test)]
+mod search_toolbar_review {
+    use super::*;
+
+    #[test]
+    fn reset_is_quiet_at_rest_but_keeps_feedback_and_high_contrast_boundary() {
+        let normal = crate::theme::wallora_theme();
+        let hc = crate::theme::wallora_high_contrast_theme();
+        let rest = quiet_reset(&normal, button::Status::Active);
+        assert!(rest.background.is_none());
+        assert_eq!(rest.border.width, 0.0);
+        assert_eq!(rest.text_color, palette::TEXT_SECONDARY);
+        assert!(
+            quiet_reset(&normal, button::Status::Hovered)
+                .background
+                .is_some()
+        );
+        assert!(quiet_reset(&hc, button::Status::Active).border.width >= 1.0);
     }
 }

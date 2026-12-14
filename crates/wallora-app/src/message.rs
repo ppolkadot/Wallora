@@ -15,10 +15,29 @@ use wallora_core::services::{
     SignInError, SignInProbe, SiteGapAction, TagMetadataResponse, UnsupportedFeature,
 };
 
+use crate::hud::{HudSource, HudTicket};
 use crate::widgets::gallery_grid::GridKey;
+use crate::widgets::scroll_chain::ScrollRequest;
 use crate::widgets::thumbnail::LoadedThumbnail;
 
 /// Top-level navigation destinations in the shell.
+/// Bare (unmodified) keys that act on the page beneath any modal sheet. They arrive from the
+/// keyboard subscription only, so a modal sheet can swallow them while explicit buttons keep
+/// working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BareShortcut {
+    /// `Space`: open or close Quick Look.
+    QuickLook,
+    /// `[`: previous wallpaper in Detail.
+    StepPrev,
+    /// `]`: next wallpaper in Detail.
+    StepNext,
+    /// `Z`: toggle 1:1 pixels in Detail.
+    ActualPixels,
+    /// `?`: keyboard shortcut help.
+    Help,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Route {
     #[default]
@@ -97,6 +116,9 @@ impl ProxyModeChoice {
 #[derive(Clone)]
 pub enum Message {
     Navigate(Route),
+    SettingsJump(&'static str),
+    SettingsScrolled,
+    SettingsSectionVisible(&'static str),
     UsernameChanged(String),
     ApiKeyChanged(String),
     SubmitSignIn,
@@ -134,11 +156,15 @@ pub enum Message {
     HomeSelectRandom,
     HomeSelectTopRange(TopRange),
     HomeToggleSiteGaps,
+    /// Short windows fold secondary route controls behind one disclosure.
+    ToggleCompactOptions,
 
     // Search & filter bar
     SearchQueryChanged(String),
     SearchSubmit,
     SearchClear,
+    /// Empty-state "Clear filters": resets the filters and keeps the typed query.
+    SearchClearFilters,
     SearchToggleFiltersPanel,
     SearchToggleCategory(Category),
     SearchTogglePurity(Purity),
@@ -163,6 +189,8 @@ pub enum Message {
         index: usize,
     },
     GalleryOpenQuickLook,
+    /// A bare key pressed with no focused widget; ignored while a modal sheet is open.
+    BareShortcut(BareShortcut),
     GalleryHoverEnter {
         kind: GalleryKind,
         index: usize,
@@ -227,9 +255,14 @@ pub enum Message {
     WindowActivated(bool),
     ToggleSidebar,
     ToggleInspector,
+    SetInspectorVisible(bool),
     SetTileTargetWidth(u16),
     AdjustTileTargetWidth(i16),
-    ToggleTileFitMode,
+    /// A wheel notch that no widget under the pointer consumed (page gutter, header, Detail
+    /// preview, status pill, a nested scroller already at its limit). The app forwards it to the
+    /// active page's own scrollable so the wheel never goes dead over part of the page.
+    PageWheel(iced::mouse::ScrollDelta),
+    SetTileFitMode(bool),
     ToggleAlwaysShowMeta(bool),
     SetUiScalePercent(u16),
     AdjustUiScalePercent(i16),
@@ -237,7 +270,6 @@ pub enum Message {
     SetBackdropMode(BackdropMode),
     ToggleReduceMotion(bool),
     ResetReduceMotionToSystem,
-    ToggleMacosTrafficLights(bool),
     CopyDiagnosticPath(String),
     FocusNext,
     FocusPrevious,
@@ -250,8 +282,18 @@ pub enum Message {
     ToggleWallhavenHub,
     DismissNotice,
     DismissToast,
-    /// The display deadline of toast `id` passed; starts its fade-out if it is still current.
-    ToastExpired(u64),
+    /// PageUp, PageDown, Home or End that no widget used: ease the active page.
+    PageScrollKey(ScrollRequest),
+    /// Wakes the UI so a freshly delivered scroll request starts on the next frame.
+    ScrollKick,
+    /// A HUD lifetime timer fired. Stale tickets (replaced, held or restarted) are ignored.
+    HudTimer(HudTicket),
+    /// The pointer entered or left a HUD message; the message never expires while hovered.
+    HudHover(HudSource, u64, bool),
+    /// Keyboard focus entered or left a HUD message's dismiss control.
+    HudFocus(HudSource, u64, bool),
+    /// A pointer press may have moved focus away from a HUD message; re-read it.
+    HudFocusRecheck,
     AnimationTick(Instant),
     EscapePressed {
         captured: bool,
@@ -382,6 +424,11 @@ impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Navigate(route) => f.debug_tuple("Navigate").field(route).finish(),
+            Self::SettingsJump(id) => f.debug_tuple("SettingsJump").field(id).finish(),
+            Self::SettingsScrolled => f.write_str("SettingsScrolled"),
+            Self::SettingsSectionVisible(id) => {
+                f.debug_tuple("SettingsSectionVisible").field(id).finish()
+            }
             Self::UsernameChanged(u) => f.debug_tuple("UsernameChanged").field(u).finish(),
             // Never log raw API key input.
             Self::ApiKeyChanged(_) => f.write_str("ApiKeyChanged(\"***\")"),
@@ -433,9 +480,11 @@ impl fmt::Debug for Message {
                 f.debug_tuple("HomeSelectTopRange").field(range).finish()
             }
             Self::HomeToggleSiteGaps => f.write_str("HomeToggleSiteGaps"),
+            Self::ToggleCompactOptions => f.write_str("ToggleCompactOptions"),
             Self::SearchQueryChanged(q) => f.debug_tuple("SearchQueryChanged").field(q).finish(),
             Self::SearchSubmit => f.write_str("SearchSubmit"),
             Self::SearchClear => f.write_str("SearchClear"),
+            Self::SearchClearFilters => f.write_str("SearchClearFilters"),
             Self::SearchToggleFiltersPanel => f.write_str("SearchToggleFiltersPanel"),
             Self::SearchToggleCategory(cat) => {
                 f.debug_tuple("SearchToggleCategory").field(cat).finish()
@@ -477,6 +526,7 @@ impl fmt::Debug for Message {
                 .field("index", index)
                 .finish(),
             Self::GalleryOpenQuickLook => f.write_str("GalleryOpenQuickLook"),
+            Self::BareShortcut(key) => f.debug_tuple("BareShortcut").field(key).finish(),
             Self::GalleryHoverEnter { kind, index } => f
                 .debug_struct("GalleryHoverEnter")
                 .field("kind", kind)
@@ -570,11 +620,15 @@ impl fmt::Debug for Message {
             }
             Self::ToggleSidebar => f.write_str("ToggleSidebar"),
             Self::ToggleInspector => f.write_str("ToggleInspector"),
+            Self::SetInspectorVisible(visible) => {
+                f.debug_tuple("SetInspectorVisible").field(visible).finish()
+            }
             Self::SetTileTargetWidth(w) => f.debug_tuple("SetTileTargetWidth").field(w).finish(),
             Self::AdjustTileTargetWidth(d) => {
                 f.debug_tuple("AdjustTileTargetWidth").field(d).finish()
             }
-            Self::ToggleTileFitMode => f.write_str("ToggleTileFitMode"),
+            Self::PageWheel(delta) => f.debug_tuple("PageWheel").field(delta).finish(),
+            Self::SetTileFitMode(cover) => f.debug_tuple("SetTileFitMode").field(cover).finish(),
             Self::ToggleAlwaysShowMeta(v) => {
                 f.debug_tuple("ToggleAlwaysShowMeta").field(v).finish()
             }
@@ -586,9 +640,6 @@ impl fmt::Debug for Message {
             Self::SetBackdropMode(m) => f.debug_tuple("SetBackdropMode").field(m).finish(),
             Self::ToggleReduceMotion(v) => f.debug_tuple("ToggleReduceMotion").field(v).finish(),
             Self::ResetReduceMotionToSystem => f.write_str("ResetReduceMotionToSystem"),
-            Self::ToggleMacosTrafficLights(v) => {
-                f.debug_tuple("ToggleMacosTrafficLights").field(v).finish()
-            }
             Self::CopyDiagnosticPath(p) => f.debug_tuple("CopyDiagnosticPath").field(p).finish(),
             Self::FocusNext => f.write_str("FocusNext"),
             Self::FocusPrevious => f.write_str("FocusPrevious"),
@@ -605,7 +656,22 @@ impl fmt::Debug for Message {
             Self::ToggleWallhavenHub => f.write_str("ToggleWallhavenHub"),
             Self::DismissNotice => f.write_str("DismissNotice"),
             Self::DismissToast => f.write_str("DismissToast"),
-            Self::ToastExpired(id) => f.debug_tuple("ToastExpired").field(id).finish(),
+            Self::PageScrollKey(r) => f.debug_tuple("PageScrollKey").field(r).finish(),
+            Self::ScrollKick => f.write_str("ScrollKick"),
+            Self::HudTimer(t) => f.debug_tuple("HudTimer").field(t).finish(),
+            Self::HudHover(s, id, h) => f
+                .debug_tuple("HudHover")
+                .field(s)
+                .field(id)
+                .field(h)
+                .finish(),
+            Self::HudFocus(s, id, h) => f
+                .debug_tuple("HudFocus")
+                .field(s)
+                .field(id)
+                .field(h)
+                .finish(),
+            Self::HudFocusRecheck => f.write_str("HudFocusRecheck"),
             Self::AnimationTick(at) => f.debug_tuple("AnimationTick").field(at).finish(),
             Self::EscapePressed { captured } => f
                 .debug_struct("EscapePressed")

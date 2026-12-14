@@ -21,6 +21,16 @@ struct AuroraUniforms {
 @group(0) @binding(0)
 var<uniform> u: AuroraUniforms;
 
+// iced builds with `web-colors` blend in sRGB space on a non-sRGB surface, so the shader must
+// write encoded values itself. On an sRGB surface the hardware encodes instead.
+const OUTPUT_ENCODE: bool = {OUTPUT_ENCODE};
+
+fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -91,11 +101,23 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     let grain = (interleaved_gradient_noise(in.position.xy) - 0.5) * grain_amp;
     rgb = max(rgb + vec3<f32>(grain), vec3<f32>(0.0));
+    if (OUTPUT_ENCODE) {
+        rgb = srgb_encode(rgb);
+    }
 
     let alpha = aa * intensity;
     return vec4<f32>(rgb * alpha, alpha);
 }
 "#;
+
+/// Aurora shader source for a surface format: `encode_output` is set when the swapchain is not
+/// sRGB, so the shader applies the transfer function the hardware would otherwise apply.
+pub fn aurora_wgsl_source(encode_output: bool) -> String {
+    AURORA_WGSL.replace(
+        "{OUTPUT_ENCODE}",
+        if encode_output { "true" } else { "false" },
+    )
+}
 
 pub fn parse_hex_color(raw: &str) -> Option<Color> {
     let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
@@ -230,7 +252,9 @@ impl shader::Pipeline for AuroraPipeline {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("wallora.aurora.shader"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(AURORA_WGSL)),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Owned(aurora_wgsl_source(
+                !format.is_srgb(),
+            ))),
         });
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -453,6 +477,25 @@ mod tests {
         let bright = palette_colors_from_hex(&["#ffffff".to_string(), "#ff7a1a".to_string()]);
         assert!(bright[0].r <= 0.56 && bright[0].g <= 0.56 && bright[0].b <= 0.56);
         assert!(bright[1].r > bright[1].b);
+    }
+
+    #[test]
+    fn aurora_wgsl_validates_for_both_output_modes() {
+        for encode in [true, false] {
+            let source = aurora_wgsl_source(encode);
+            assert!(
+                !source.contains("{OUTPUT_ENCODE}"),
+                "placeholder left behind"
+            );
+            let module = wgpu::naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|e| panic!("wgsl does not parse: {}", e.emit_to_string(&source)));
+            wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .expect("wgsl validates");
+        }
     }
 
     #[test]

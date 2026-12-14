@@ -11,6 +11,8 @@ description = "Wallora — An unofficial native Wallhaven client for Windows"
 workspace = true
 
 [dependencies]
+# Access the actual configured Iced swapchain mode without parsing logs.
+iced_wgpu = { version = "=0.14.0", default-features = false }
 iced.workspace = true
 image.workspace = true
 rfd.workspace = true
