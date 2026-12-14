@@ -92,7 +92,7 @@ where
     let sidebar = container(build_sidebar(&state))
         .width(Length::Fill)
         .style(crate::theme::reading_tint_style(native_backdrop));
-    let header = container(header).style(crate::theme::reading_tint_style(native_backdrop));
+    let header = super::gallery_header(header, compact_height, native_backdrop);
     let main_pane = build_main_pane(state, folded);
 
     let body: Element<'a, Message> = if compact_width || folded {
@@ -659,9 +659,7 @@ where
             thumbnail_state: state.thumbnail_state,
         });
 
-        let header = container(header)
-            .width(Length::Fill)
-            .style(crate::theme::reading_tint_style(!state.solid_fallback));
+        let header = super::gallery_header(header, folded, !state.solid_fallback);
         return column![header, grid]
             .spacing(if folded { 8 } else { 12 })
             .width(Length::Fill)

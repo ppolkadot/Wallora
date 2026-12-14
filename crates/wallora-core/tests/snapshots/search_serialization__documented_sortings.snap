@@ -1,9 +1,9 @@
 ---
 source: crates/wallora-core/tests/search_serialization.rs
-expression: sortings
+expression: "sortings.join(\"\\n\")"
 ---
 sorting=date_added
-sorting=relevance
+q=mountains&sorting=relevance
 sorting=random
 sorting=views
 sorting=favorites

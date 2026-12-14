@@ -304,14 +304,13 @@ where
     };
 
     let reading_tint = || crate::theme::reading_tint_style(!state.solid_fallback);
-    let top_bar =
-        container(
-            top_bar
-                .wrap()
-                .vertical_spacing(if state.compact_height { 6 } else { 8 }),
-        )
-        .width(Length::Fill)
-        .style(reading_tint());
+    let top_bar = super::gallery_header(
+        top_bar
+            .wrap()
+            .vertical_spacing(if state.compact_height { 6 } else { 8 }),
+        state.compact_height,
+        !state.solid_fallback,
+    );
     let options = container(options).style(reading_tint());
     let site_link = container(site_link).style(reading_tint());
     column![

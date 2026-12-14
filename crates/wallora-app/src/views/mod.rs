@@ -226,3 +226,17 @@ pub(crate) fn gallery_filter_bar<'a>(props: GalleryFilterBarProps) -> Element<'a
         .style(bento_card_style())
         .into()
 }
+
+pub(super) fn gallery_header<'a>(
+    content: impl Into<Element<'a, Message>>,
+    compact: bool,
+    native_backdrop: bool,
+) -> iced::widget::Container<'a, Message> {
+    container(content)
+        .padding([
+            if compact { 0.0 } else { 8.0 },
+            crate::theme::glass::PANE_INSET,
+        ])
+        .width(Length::Fill)
+        .style(crate::theme::reading_pane_style(native_backdrop))
+}

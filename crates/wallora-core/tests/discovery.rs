@@ -302,7 +302,7 @@ async fn every_view_builds_documented_queries_with_session_defaults() {
     assert_eq!(search["categories"], "101");
     assert_eq!(search["purity"], "110");
     assert_eq!(search["atleast"], "1920x1080");
-    assert_eq!(search["resolutions"], "2560x1440");
+    assert!(!search.contains_key("resolutions"));
     assert_eq!(search["ratios"], "16x9");
     assert_eq!(search["colors"], "336699");
     assert!(!search.contains_key("topRange"));
@@ -316,6 +316,78 @@ async fn every_view_builds_documented_queries_with_session_defaults() {
     toplist_search.sorting = Some(Sorting::Toplist);
     let request = c.set_filters(toplist_search).unwrap();
     assert_eq!(pair_map(&request.query)["topRange"], "1M");
+}
+
+#[test]
+fn search_sort_and_filter_combinations_match_wallhaven_parameters() {
+    let mut controller =
+        DiscoveryController::new(SessionScope::guest(1), DiscoveryFilters::default());
+    controller.set_view(DiscoveryView::Search).unwrap();
+
+    for (query, has_query, can_rank) in [
+        ("", false, false),
+        (" \t ", false, false),
+        ("-city -ocean", true, false),
+        (" mountain -city ", true, true),
+    ] {
+        controller.set_terms(SearchTerms::raw(query));
+        for (sorting, blank, with_query) in [
+            (None, "date_added", "relevance"),
+            (Some(Sorting::Relevance), "date_added", "relevance"),
+            (Some(Sorting::DateAdded), "date_added", "date_added"),
+            (Some(Sorting::Random), "random", "random"),
+            (Some(Sorting::Views), "views", "views"),
+            (Some(Sorting::Favorites), "favorites", "favorites"),
+            (Some(Sorting::Toplist), "toplist", "toplist"),
+        ] {
+            for (order, direction) in [(SortOrder::Asc, "asc"), (SortOrder::Desc, "desc")] {
+                let mut filters = controller.filters().clone();
+                filters.sorting = sorting;
+                filters.order = Some(order);
+                filters.top_range = Some(TopRange::OneWeek);
+                controller.set_filters(filters);
+                let pairs = pair_map(&controller.query_for_page(2));
+                assert_eq!(pairs["sorting"], if can_rank { with_query } else { blank });
+                assert_eq!(
+                    pairs.get("q").map(String::as_str),
+                    has_query.then_some(query)
+                );
+                assert_eq!(pairs["categories"], "111");
+                assert_eq!(pairs["purity"], "100");
+                assert_eq!(pairs["order"], direction);
+                assert_eq!(pairs["page"], "2");
+                assert_eq!(
+                    pairs.contains_key("topRange"),
+                    sorting == Some(Sorting::Toplist)
+                );
+                if sorting == Some(Sorting::Toplist) {
+                    assert_eq!(pairs["topRange"], "1w");
+                }
+                assert!(!pairs.contains_key("seed"));
+            }
+        }
+    }
+
+    let mut query = SearchQuery {
+        sorting: Some(Sorting::Random),
+        resolutions: vec![Dimensions::new(1920, 1080), Dimensions::new(2560, 1440)],
+        seed: Some("abc123".into()),
+        top_range: Some(TopRange::OneMonth),
+        page: Some(2),
+        ..SearchQuery::default()
+    };
+    let exact = pair_map(&query);
+    assert_eq!(exact["resolutions"], "1920x1080,2560x1440");
+    assert_eq!(exact["seed"], "abc123");
+    assert_eq!(exact["page"], "2");
+    assert!(!exact.contains_key("atleast"));
+    assert!(!exact.contains_key("topRange"));
+    query.atleast = Some(Dimensions::new(3840, 2160));
+    query.sorting = Some(Sorting::Views);
+    let minimum = pair_map(&query);
+    assert_eq!(minimum["atleast"], "3840x2160");
+    assert!(!minimum.contains_key("resolutions"));
+    assert!(!minimum.contains_key("seed"));
 }
 
 #[tokio::test]

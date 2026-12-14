@@ -106,6 +106,7 @@ pub(crate) struct Reveal<'a, Message> {
     offset: Vector,
     duration: Duration,
     on_mount: bool,
+    sidebar: Option<(f32, f32)>,
 }
 
 impl<'a, Message> Reveal<'a, Message> {
@@ -129,6 +130,7 @@ impl<'a, Message> Reveal<'a, Message> {
             offset: Vector::new(direction * ROUTE_SLIDE, 0.0),
             duration: MEDIUM,
             on_mount: false,
+            sidebar: None,
         }
     }
 
@@ -152,6 +154,28 @@ impl<'a, Message> Reveal<'a, Message> {
             offset: Vector::new(0.0, rise),
             duration,
             on_mount: true,
+            sidebar: None,
+        }
+    }
+
+    /// Reserves only the visible width while sliding a full-size sidebar off the left edge.
+    /// The labels and controls keep their geometry throughout the transition.
+    pub(crate) fn sidebar(
+        content: impl Into<Element<'a, Message>>,
+        width: f32,
+        progress: f32,
+    ) -> Self {
+        let mut reveal = Self::route(content, 0, 1.0, true, Color::TRANSPARENT);
+        reveal.offset = Vector::ZERO;
+        reveal.sidebar = Some((width, width * progress));
+        reveal
+    }
+
+    fn content_layout<'b>(&self, layout: Layout<'b>) -> Layout<'b> {
+        if self.sidebar.is_some() {
+            layout.children().next().expect("sidebar content")
+        } else {
+            layout
         }
     }
 
@@ -194,11 +218,15 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Reveal<'_, Messag
     }
 
     fn size(&self) -> Size<Length> {
-        self.content.as_widget().size()
+        self.sidebar.map_or_else(
+            || self.content.as_widget().size(),
+            |(_, visible)| Size::new(Length::Fixed(visible), Length::Fill),
+        )
     }
 
     fn size_hint(&self) -> Size<Length> {
-        self.content.as_widget().size_hint()
+        self.sidebar
+            .map_or_else(|| self.content.as_widget().size_hint(), |_| self.size())
     }
 
     fn layout(
@@ -207,9 +235,25 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Reveal<'_, Messag
         renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+        let Some((width, visible)) = self.sidebar else {
+            return self
+                .content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, limits);
+        };
+        let child_limits = layout::Limits::new(
+            Size::new(width, limits.min().height),
+            Size::new(width, limits.max().height),
+        );
+        let child =
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &child_limits);
+        let height = child.size().height;
+        layout::Node::with_children(
+            Size::new(visible, height),
+            vec![child.move_to(Point::new(visible - width, 0.0))],
+        )
     }
 
     fn operate(
@@ -219,6 +263,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Reveal<'_, Messag
         renderer: &iced::Renderer,
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
+        let layout = self.content_layout(layout);
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
@@ -247,6 +292,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Reveal<'_, Messag
             }
         }
         let placement = self.placement(layout.bounds(), state.progress);
+        let layout = self.content_layout(layout);
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -271,6 +317,23 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Reveal<'_, Messag
     ) {
         let progress = tree.state.downcast_ref::<RevealState>().progress;
         let bounds = layout.bounds();
+        if self.sidebar.is_some() {
+            // Iced clips in window coordinates, including the part that moved off-screen.
+            if let Some(clip) = bounds.intersection(viewport) {
+                renderer.with_layer(clip, |renderer| {
+                    self.content.as_widget().draw(
+                        &tree.children[0],
+                        renderer,
+                        theme,
+                        style,
+                        self.content_layout(layout),
+                        cursor,
+                        &clip,
+                    );
+                });
+            }
+            return;
+        }
         let placement = self.placement(bounds, progress);
         if placement.is_identity() {
             self.content.as_widget().draw(
@@ -331,7 +394,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Reveal<'_, Messag
         let placement = self.placement(layout.bounds(), progress);
         self.content.as_widget().mouse_interaction(
             &tree.children[0],
-            layout,
+            self.content_layout(layout),
             placement.cursor(cursor),
             viewport,
             renderer,
@@ -351,6 +414,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Reveal<'_, Messag
         if (placement.scale - 1.0).abs() >= 1e-4 {
             return None;
         }
+        let layout = self.content_layout(layout);
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
             layout,

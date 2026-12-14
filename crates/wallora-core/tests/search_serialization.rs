@@ -111,9 +111,9 @@ async fn full_documented_filters_serialize_deterministically() {
             atleast: Some(Dimensions::new(1920, 1080)),
             resolutions: vec![Dimensions::new(1920, 1080), Dimensions::new(2560, 1440)],
             ratios: vec![AspectRatio::new("16x9"), AspectRatio::new("21x9")],
-            colors: Some("#F37316".to_string()),
+            colors: Some("#FF9900".to_string()),
             page: Some(3),
-            seed: Some("seed42xyz".to_string()),
+            seed: Some("seed42".to_string()),
             priority: RequestPriority::Interactive,
         },
     )
@@ -138,6 +138,7 @@ async fn all_documented_sortings_and_top_ranges_serialize() {
         let recorded = record_search(
             &server,
             SearchQuery {
+                q: (sorting == Sorting::Relevance).then(|| "mountains".to_owned()),
                 sorting: Some(sorting),
                 ..Default::default()
             },
@@ -170,6 +171,51 @@ async fn all_documented_sortings_and_top_ranges_serialize() {
 
     assert_snapshot!("documented_sortings", sortings.join("\n"));
     assert_snapshot!("documented_top_ranges", top_ranges.join("\n"));
+}
+
+#[tokio::test]
+async fn blank_relevance_falls_back_and_random_sends_the_original_seed() {
+    let server = server().await;
+    for query in [None, Some(String::new()), Some("  \t ".into())] {
+        let recorded = record_search(
+            &server,
+            SearchQuery {
+                q: query,
+                sorting: Some(Sorting::Relevance),
+                order: Some(SortOrder::Desc),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(recorded.query(), "sorting=date_added&order=desc");
+    }
+
+    let excluded = record_search(
+        &server,
+        SearchQuery {
+            q: Some("-city".into()),
+            sorting: Some(Sorting::Relevance),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(excluded.query(), "q=-city&sorting=date_added");
+
+    let recorded = record_search(
+        &server,
+        SearchQuery {
+            sorting: Some(Sorting::Random),
+            resolutions: vec![Dimensions::new(1920, 1080), Dimensions::new(2560, 1440)],
+            page: Some(2),
+            seed: Some("ab12CD".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        recorded.query(),
+        "sorting=random&resolutions=1920x1080%2C2560x1440&page=2&seed=ab12CD"
+    );
 }
 
 #[tokio::test]

@@ -1,8 +1,8 @@
 use iced::widget::{Id, button, column, container, row, rule, scrollable, text, text_input};
 use iced::{Alignment, Border, Color, Element, Length};
 use wallora_core::domain::{
-    AspectRatio, Category, Dimensions, Purity, PurityMask, SortOrder, Sorting, TopRange, Wallpaper,
-    WallpaperId,
+    AspectRatio, Category, Dimensions, Purity, PurityMask, SearchTerms, SortOrder, Sorting,
+    TopRange, Wallpaper, WallpaperId,
 };
 use wallora_core::services::{DiscoveryController, DiscoveryFilters, UnsupportedFeature};
 
@@ -341,19 +341,18 @@ fn category_chip<'a>(
     selected: bool,
     item: Category,
 ) -> Element<'a, Message> {
-    let mark = text(if selected { "\u{2713}" } else { "" })
-        .size(12)
-        .font(FONT_SEMIBOLD)
-        .width(11);
+    let mut label_row = row![text(label).size(12).font(FONT_SEMIBOLD)]
+        .spacing(4)
+        .align_y(Alignment::Center);
+    if selected {
+        label_row = label_row.push(icon(Icon::Check, 10.0, palette::TEXT_PRIMARY));
+    }
     focusable_button_with_radius(
         id,
-        button(
-            row![mark, text(label).size(12).font(FONT_SEMIBOLD)]
-                .spacing(3)
-                .align_y(Alignment::Center),
-        )
-        .padding([5, 8])
-        .style(pill_button_style(selected)),
+        button(container(label_row).center_x(Length::Fill))
+            .width(78)
+            .padding([5, 6])
+            .style(pill_button_style(selected)),
         Some(Message::SearchToggleCategory(item)),
         glass::RADIUS_CONTROL,
     )
@@ -377,6 +376,7 @@ where
     F: Fn(&Wallpaper) -> ThumbnailViewState<'a>,
 {
     let filters = state.controller.filters();
+    let sorting = state.controller.effective_sorting();
     let adv_count = active_advanced_filter_count(filters);
     let filters_label = if state.filters_expanded {
         "Close filters".to_string()
@@ -436,7 +436,7 @@ where
     let mut secondary = row![reset, filters_button]
         .spacing(6)
         .align_y(Alignment::Center);
-    if filters.sorting == Some(Sorting::Random) {
+    if sorting == Sorting::Random {
         secondary = secondary.push(toolbar_pill_button(
             Id::new("search-new-random"),
             Icon::Shuffle,
@@ -494,29 +494,28 @@ where
                     id: Id::new("search-inline-sort-latest"),
                     label: "Latest",
                     icon: None,
-                    active: filters.sorting.is_none()
-                        || filters.sorting == Some(Sorting::DateAdded),
+                    active: sorting == Sorting::DateAdded,
                     message: Message::SearchSelectSorting(Sorting::DateAdded),
                 },
                 SegmentedItem {
                     id: Id::new("search-inline-sort-relevance"),
                     label: "Relevance",
                     icon: None,
-                    active: filters.sorting == Some(Sorting::Relevance),
+                    active: sorting == Sorting::Relevance,
                     message: Message::SearchSelectSorting(Sorting::Relevance),
                 },
                 SegmentedItem {
                     id: Id::new("search-inline-sort-toplist"),
                     label: "Toplist",
                     icon: None,
-                    active: filters.sorting == Some(Sorting::Toplist),
+                    active: sorting == Sorting::Toplist,
                     message: Message::SearchSelectSorting(Sorting::Toplist),
                 },
                 SegmentedItem {
                     id: Id::new("search-inline-sort-random"),
                     label: "Random",
                     icon: None,
-                    active: filters.sorting == Some(Sorting::Random),
+                    active: sorting == Sorting::Random,
                     message: Message::SearchSelectSorting(Sorting::Random),
                 },
             ],
@@ -643,9 +642,7 @@ where
         thumbnail_state: state.thumbnail_state,
     });
 
-    let top = container(top)
-        .width(Length::Fill)
-        .style(crate::theme::reading_tint_style(!state.solid_fallback));
+    let top = super::gallery_header(top, state.compact_height, !state.solid_fallback);
     column![top, grid]
         .spacing(12)
         .width(Length::Fill)
@@ -655,6 +652,7 @@ where
 
 pub struct SearchFiltersOverlayState<'a> {
     pub draft: &'a SearchFiltersDraft,
+    pub terms: SearchTerms,
     pub applied_filters: &'a DiscoveryFilters,
     pub selectable_purity: PurityMask,
     pub input_ids: &'a SearchInputIds,
@@ -668,6 +666,7 @@ pub struct SearchFiltersOverlayState<'a> {
 pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, Message> {
     let draft = state.draft;
     let filters = &draft.filters;
+    let sorting = Sorting::for_search(filters.sorting, &state.terms);
     let draft_modified = draft.has_pending_changes(state.applied_filters);
 
     let category_row = row![
@@ -753,7 +752,7 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
             id: Id::from(format!("search-modal-sort-{}", option.as_param())),
             label: sorting_label(option),
             icon: None,
-            active: filters.sorting == Some(option),
+            active: sorting == option,
             message: Message::SearchSelectSorting(option),
         })
         .collect();
@@ -787,12 +786,12 @@ pub fn filters_overlay<'a>(state: SearchFiltersOverlayState<'a>) -> Element<'a, 
     .vertical_spacing(6);
 
     let status_note = if draft_modified {
-        text("Not applied. Apply to update results, or cancel to keep them.")
+        text("Apply filters to update results.")
             .size(12)
             .font(FONT_SEMIBOLD)
             .color(palette::WARNING)
     } else {
-        text("These filters are applied to your results.")
+        text("Filters applied")
             .size(12)
             .font(FONT_SEMIBOLD)
             .color(palette::TEXT_SECONDARY)

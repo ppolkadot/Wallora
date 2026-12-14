@@ -7,12 +7,16 @@ use std::time::Duration;
 use url::Url;
 use wallora_core::domain::{
     AccountId, Category, CollectionSummary, CredentialStore, InMemoryCredentialStore, Purity,
-    PurityMask, QueryEcho, RequestPriority, SearchQuery, SecretString, SessionScope, Tag,
-    WallpaperId,
+    PurityMask, QueryEcho, RequestPriority, SearchQuery, SearchTerms, SecretString, SessionScope,
+    Sorting, Tag, WallpaperId,
 };
 use wallora_core::provider::{
     Provider, ProviderError, WALLORA_USER_AGENT, WallhavenClient, WallhavenClientConfig,
 };
+use wallora_core::services::{
+    ApplyOutcome, DiscoveryController, DiscoveryFilters, DiscoveryView, SessionManager, fetch_page,
+};
+use wallora_core::storage::SqliteStore;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -65,6 +69,81 @@ fn count_query_requests(requests: &[Request], needle: &str) -> usize {
                 .any(|(key, value)| key == "q" && value == needle)
         })
         .count()
+}
+
+#[tokio::test]
+async fn random_pagination_sends_the_first_response_seed_until_reload() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/search"))
+        .and(query_param("sorting", "random"))
+        .respond_with(|request: &Request| {
+            let page = request
+                .url
+                .query_pairs()
+                .find(|(key, _)| key == "page")
+                .map_or(1, |(_, value)| value.parse::<u32>().unwrap());
+            let mut body: serde_json::Value = serde_json::from_str(FIXTURE_SEARCH_PAGE).unwrap();
+            body["meta"]["current_page"] = page.into();
+            body["meta"]["last_page"] = 3.into();
+            body["meta"]["seed"] = if page == 1 { "Ab12Cd" } else { "Xy98Zv" }.into();
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(5)
+        .mount(&server)
+        .await;
+
+    let client = test_client(&server);
+    let mut session = SessionManager::restore(
+        Arc::new(SqliteStore::open_in_memory().unwrap()),
+        Arc::new(InMemoryCredentialStore::new()),
+    );
+    let filters = DiscoveryFilters {
+        sorting: Some(Sorting::Random),
+        ..DiscoveryFilters::default()
+    };
+    let mut controller = DiscoveryController::new(session.scope(), filters);
+
+    let first = controller.set_view(DiscoveryView::Search).unwrap();
+    let result = fetch_page(&client, first).await;
+    assert!(matches!(
+        controller.apply_response(&mut session, result),
+        ApplyOutcome::Applied { .. }
+    ));
+    for _ in 2..=3 {
+        let next = controller.request_next_page().unwrap();
+        let result = fetch_page(&client, next).await;
+        assert!(matches!(
+            controller.apply_response(&mut session, result),
+            ApplyOutcome::Applied { .. }
+        ));
+    }
+
+    let refreshed = fetch_page(&client, controller.refresh()).await;
+    assert!(matches!(
+        controller.apply_response(&mut session, refreshed),
+        ApplyOutcome::Applied { .. }
+    ));
+    let new_search = controller.set_terms(SearchTerms::raw("ocean")).unwrap();
+    let result = fetch_page(&client, new_search).await;
+    assert!(matches!(
+        controller.apply_response(&mut session, result),
+        ApplyOutcome::Applied { .. }
+    ));
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 5);
+    for (request, expected) in requests.iter().zip([
+        (None, None, None),
+        (Some("2"), Some("Ab12Cd"), None),
+        (Some("3"), Some("Ab12Cd"), None),
+        (None, None, None),
+        (None, None, Some("ocean")),
+    ]) {
+        let query: std::collections::HashMap<_, _> = request.url.query_pairs().collect();
+        let param = |key| query.get(key).map(std::borrow::Cow::as_ref);
+        assert_eq!((param("page"), param("seed"), param("q")), expected);
+    }
 }
 
 #[tokio::test]

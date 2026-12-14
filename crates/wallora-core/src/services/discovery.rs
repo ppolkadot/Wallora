@@ -453,12 +453,12 @@ impl DiscoveryController {
     }
 
     /// Sorting in effect for the current view.
-    fn effective_sorting(&self) -> Option<Sorting> {
+    pub fn effective_sorting(&self) -> Sorting {
         match self.view {
-            DiscoveryView::Latest => Some(Sorting::DateAdded),
-            DiscoveryView::Toplist { .. } => Some(Sorting::Toplist),
-            DiscoveryView::Random => Some(Sorting::Random),
-            DiscoveryView::Search => self.filters.sorting,
+            DiscoveryView::Latest => Sorting::DateAdded,
+            DiscoveryView::Toplist { .. } => Sorting::Toplist,
+            DiscoveryView::Random => Sorting::Random,
+            DiscoveryView::Search => Sorting::for_search(self.filters.sorting, &self.terms),
         }
     }
 
@@ -467,7 +467,7 @@ impl DiscoveryController {
         let sorting = self.effective_sorting();
         let top_range = match self.view {
             DiscoveryView::Toplist { range } => Some(range),
-            DiscoveryView::Search if sorting == Some(Sorting::Toplist) => {
+            DiscoveryView::Search if sorting == Sorting::Toplist => {
                 Some(self.filters.top_range.unwrap_or(TopRange::OneMonth))
             }
             _ => None,
@@ -480,7 +480,7 @@ impl DiscoveryController {
             q,
             categories: Some(self.filters.categories),
             purity: Some(self.filters.purity),
-            sorting,
+            sorting: Some(sorting),
             order: self.filters.order,
             top_range,
             atleast: self.filters.atleast,
@@ -488,7 +488,7 @@ impl DiscoveryController {
             ratios: self.filters.ratios.clone(),
             colors: self.filters.colors.clone(),
             page: (page > 1).then_some(page),
-            seed: if sorting == Some(Sorting::Random) {
+            seed: if sorting == Sorting::Random {
                 self.seed.clone()
             } else {
                 None
@@ -688,7 +688,7 @@ impl DiscoveryController {
         self.fetched_pages.insert(page);
         self.last_page = Some(data.meta.last_page);
         self.total = Some(data.meta.total);
-        if self.effective_sorting() == Some(Sorting::Random)
+        if self.effective_sorting() == Sorting::Random
             && self.seed.is_none()
             && let Some(seed) = data.meta.seed.filter(|seed| !seed.is_empty())
         {

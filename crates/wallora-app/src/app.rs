@@ -1454,6 +1454,7 @@ pub struct WalloraApp {
     glass_off: bool,
     settings_active_section: &'static str,
     sidebar_collapsed: bool,
+    sidebar_slide: Option<motion::Transition>,
     window_id: Option<iced::window::Id>,
     window_maximized: bool,
     traffic_lights_hovered: bool,
@@ -1745,6 +1746,7 @@ impl WalloraApp {
             glass_off: glass_shader::glass_disabled_by_env(),
             settings_active_section: "settings-backdrop-acrylic",
             sidebar_collapsed: false,
+            sidebar_slide: None,
             window_id: None,
             window_maximized: false,
             traffic_lights_hovered: false,
@@ -1883,6 +1885,9 @@ impl WalloraApp {
         self.system_transparency = wallora_windows::system_transparency_enabled();
         self.system_high_contrast = wallora_windows::system_high_contrast();
         self.system_reduced_motion = wallora_windows::system_prefers_reduced_motion();
+        if self.effective_reduce_motion() {
+            self.sidebar_slide = None;
+        }
         self.dwm_backdrop_mode() != before
     }
 
@@ -1917,7 +1922,25 @@ impl WalloraApp {
                     .notice_hud
                     .as_ref()
                     .is_some_and(|n| n.life.wants_frames(now)));
-        hover_animating || hud_animating
+        let sidebar_animating = !self.effective_reduce_motion()
+            && self
+                .sidebar_slide
+                .is_some_and(|slide| slide.is_active(self.hover_anim_now));
+        hover_animating || hud_animating || sidebar_animating
+    }
+
+    fn sidebar_progress(&self) -> f32 {
+        let settled = if self.layout.sidebar_visible {
+            1.0
+        } else {
+            0.0
+        };
+        if self.effective_reduce_motion() {
+            settled
+        } else {
+            self.sidebar_slide
+                .map_or(settled, |slide| slide.value(self.hover_anim_now))
+        }
     }
 
     /// Shows a transient HUD toast and schedules its expiry. Each toast gets a unique id and
@@ -2846,6 +2869,9 @@ impl WalloraApp {
         if self.separate_caption_row_for(&layout) {
             layout.header_height += CAPTION_TARGET_SIZE + 12.0;
         }
+        if layout.breakpoint != ShellBreakpoint::Expanded {
+            self.sidebar_slide = None;
+        }
         self.layout = layout;
         let full_w = layout.gallery_avail_width(false, 0.0, true);
         let collections_w = layout.gallery_avail_width(true, COLLECTIONS_SIDEBAR_WIDTH, true);
@@ -3478,6 +3504,22 @@ impl WalloraApp {
                 } else {
                     let mut filters = self.search.controller.filters().clone();
                     filters.sorting = Some(sorting);
+                    if sorting == Sorting::Relevance
+                        && !self.search.controller.terms().supports_relevance()
+                    {
+                        if self.search_query_input == self.search.controller.terms().render()
+                            || self.search_query_input.trim().is_empty()
+                        {
+                            return Task::batch([
+                                self.show_toast(
+                                    HudLevel::Info,
+                                    "Enter a query to sort by relevance",
+                                ),
+                                operation::focus(self.search_input_ids.query.clone()),
+                            ]);
+                        }
+                        return self.submit_search_with_filters(&filters);
+                    }
                     if sorting == Sorting::Toplist && filters.top_range.is_none() {
                         filters.top_range = Some(self.session.browse_defaults().toplist_range);
                     }
@@ -3520,9 +3562,15 @@ impl WalloraApp {
                 if self.active_overlay == Some(ActiveOverlay::SearchFilters)
                     && let Some(draft) = &mut self.search_filters_draft
                 {
+                    if !value.trim().is_empty() {
+                        draft.resolutions_input.clear();
+                    }
                     draft.atleast_input = value;
                     draft.error = None;
                 } else {
+                    if !value.trim().is_empty() {
+                        self.search_resolutions_input.clear();
+                    }
                     self.search_atleast_input = value;
                     self.search_filter_error = None;
                 }
@@ -3532,9 +3580,15 @@ impl WalloraApp {
                 if self.active_overlay == Some(ActiveOverlay::SearchFilters)
                     && let Some(draft) = &mut self.search_filters_draft
                 {
+                    if !value.trim().is_empty() {
+                        draft.atleast_input.clear();
+                    }
                     draft.resolutions_input = value;
                     draft.error = None;
                 } else {
+                    if !value.trim().is_empty() {
+                        self.search_atleast_input.clear();
+                    }
                     self.search_resolutions_input = value;
                     self.search_filter_error = None;
                 }
@@ -4873,11 +4927,7 @@ impl WalloraApp {
                 }
                 Task::none()
             }
-            Message::ToggleSidebar => {
-                self.sidebar_collapsed = !self.sidebar_collapsed;
-                let size = Size::new(self.layout.window_width, self.layout.window_height);
-                self.handle_window_resized(size)
-            }
+            Message::ToggleSidebar => self.toggle_sidebar_at(Instant::now()),
             Message::InspectorShortcut => {
                 // The bare `I` key is ignored while an overlay owns the keyboard. Overlay buttons
                 // (Spotlight's "Toggle Inspector") send `ToggleInspector` directly.
@@ -4978,12 +5028,18 @@ impl WalloraApp {
                 let mut prefs = self.ui_prefs.clone();
                 prefs.reduce_motion = Some(enabled);
                 self.save_ui_prefs(prefs);
+                if self.effective_reduce_motion() {
+                    self.sidebar_slide = None;
+                }
                 Task::none()
             }
             Message::ResetReduceMotionToSystem => {
                 let mut prefs = self.ui_prefs.clone();
                 prefs.reduce_motion = None;
                 self.save_ui_prefs(prefs);
+                if self.effective_reduce_motion() {
+                    self.sidebar_slide = None;
+                }
                 Task::none()
             }
             Message::CopyDiagnosticPath(path) => {
@@ -5083,10 +5139,17 @@ impl WalloraApp {
                 // Frames only smooth the picture; removal belongs to the HUD timers.
                 self.hover_anim_now = now;
                 self.toast_now = now;
+                if self
+                    .sidebar_slide
+                    .is_some_and(|slide| !slide.is_active(now))
+                {
+                    self.sidebar_slide = None;
+                }
                 Task::none()
             }
             Message::SearchPresetResolution(val) => {
                 if let Some(draft) = &mut self.search_filters_draft {
+                    draft.atleast_input.clear();
                     draft.resolutions_input = toggle_comma_token(&draft.resolutions_input, &val);
                     draft.error = None;
                 }
@@ -6038,6 +6101,28 @@ impl WalloraApp {
         })
     }
 
+    fn toggle_sidebar_at(&mut self, now: Instant) -> Task<Message> {
+        let was_visible = self.layout.sidebar_visible;
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        let size = Size::new(self.layout.window_width, self.layout.window_height);
+        let task = self.handle_window_resized(size);
+        let visible = self.layout.sidebar_visible;
+        if was_visible != visible && !self.effective_reduce_motion() {
+            let mut slide = self
+                .sidebar_slide
+                .unwrap_or_else(|| motion::Transition::at(f32::from(u8::from(was_visible)), now));
+            let (duration, curve) = if visible {
+                (motion::MEDIUM, motion::Curve::Out)
+            } else {
+                (motion::exit_of(motion::MEDIUM), motion::Curve::In)
+            };
+            slide.retarget(f32::from(u8::from(visible)), now, duration, curve);
+            self.sidebar_slide = Some(slide);
+            self.hover_anim_now = now;
+        }
+        task
+    }
+
     fn handle_window_resized(&mut self, size: Size) -> Task<Message> {
         // Minimising reports a degenerate size; keep the real layout until the window returns.
         if size.width < 1.0 || size.height < 1.0 {
@@ -6209,8 +6294,12 @@ impl WalloraApp {
 
     fn submit_search(&mut self) -> Task<Message> {
         let base = self.search.controller.filters().clone();
+        self.submit_search_with_filters(&base)
+    }
+
+    fn submit_search_with_filters(&mut self, base: &DiscoveryFilters) -> Task<Message> {
         let next_filters = match Self::parse_search_filter_inputs_from(
-            &base,
+            base,
             &self.search_atleast_input,
             &self.search_resolutions_input,
             &self.search_ratios_input,
@@ -6700,7 +6789,12 @@ impl WalloraApp {
             container(body)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(crate::theme::reading_tint_style(
+                .padding(if matches!(self.route, Route::Settings | Route::Account) {
+                    glass::PANE_INSET
+                } else {
+                    0.0
+                })
+                .style(crate::theme::reading_pane_style(
                     glass_ctx.appearance.dwm_active && !has_gallery,
                 )),
         )
@@ -6789,7 +6883,9 @@ impl WalloraApp {
                     .then_some((&self.snap_layout, self.scale_factor())),
             )
         };
-        let (sidebar, header) = if self.layout.sidebar_visible {
+        let sidebar_progress = self.sidebar_progress();
+        let sidebar: Element<'_, Message> = if self.layout.sidebar_visible || sidebar_progress > 0.0
+        {
             let account_badge = match self.session.active_account() {
                 Some(acct) => ellipsize_username(&acct.username, 12),
                 None => "Guest".to_string(),
@@ -6899,7 +6995,17 @@ impl WalloraApp {
                 })
                 .width(Length::Fixed(SIDEBAR_WIDTH))
                 .height(Length::Fill);
+            Reveal::sidebar(
+                ViewFrame::inert(!self.layout.sidebar_visible, sidebar),
+                SIDEBAR_WIDTH,
+                sidebar_progress,
+            )
+            .into()
+        } else {
+            Space::new().into()
+        };
 
+        let header: Element<'_, Message> = if self.layout.sidebar_visible {
             // The window is always undecorated: the title row carries the traffic lights.
             let mut top_toolbar = row![].spacing(8).align_y(Alignment::Center);
             top_toolbar = top_toolbar.push(caption_controls(
@@ -6946,7 +7052,7 @@ impl WalloraApp {
                     glass_ctx.appearance.dwm_active,
                 ));
 
-            (Element::from(sidebar), Element::from(toolbar_strip))
+            toolbar_strip.into()
         } else {
             let primary_nav = [
                 (Route::Home, self.header_ids.home.clone()),
@@ -7159,7 +7265,7 @@ impl WalloraApp {
                 .width(Length::Fill);
             header_rows = header_rows.push(header);
 
-            (Space::new().into(), header_rows.into())
+            header_rows.into()
         };
 
         // Keep the route and its state in the same slot when navigation reflows.
@@ -7343,6 +7449,7 @@ impl WalloraApp {
                 ActiveOverlay::SearchFilters => self.search_filters_draft.as_ref().map(|draft| {
                     views::search::filters_overlay(views::search::SearchFiltersOverlayState {
                         draft,
+                        terms: SearchTerms::raw(self.search_query_input.as_str()),
                         applied_filters: self.search.controller.filters(),
                         selectable_purity: selectable,
                         input_ids: &self.search_input_ids,
@@ -8441,7 +8548,7 @@ mod tests {
         assert_eq!(q.sorting, Some(Sorting::Toplist));
         assert_eq!(q.order, Some(SortOrder::Asc));
         assert_eq!(q.top_range, Some(TopRange::ThreeDays));
-        assert_eq!(q.atleast, Some(Dimensions::new(1920, 1080)));
+        assert_eq!(q.atleast, None);
         assert_eq!(
             q.resolutions,
             vec![Dimensions::new(2560, 1440), Dimensions::new(3840, 2160)]
@@ -11609,12 +11716,14 @@ mod tests {
         let compact = Size::new(720.0, 370.0);
         let _ = app.update(Message::WindowResized(compact));
         let _ = app.ensure_route_loaded(Route::Home);
-        let _ = deliver_page(
-            &mut app,
-            GalleryKind::Home,
-            1,
-            Ok(sample_page(&["sfwl", "sfwd", "sfwa"], 1, 1, None)),
-        );
+        let mut photos = sample_page(&["sfwl", "sfwd", "sfwa"], 1, 1, None);
+        photos.data[0].dimension_x = 1080;
+        photos.data[0].dimension_y = 1920;
+        photos.data[0].resolution = "1080x1920".into();
+        photos.data[1].dimension_x = 3840;
+        photos.data[1].dimension_y = 1080;
+        photos.data[1].resolution = "3840x1080".into();
+        let _ = deliver_page(&mut app, GalleryKind::Home, 1, Ok(photos));
         let _ = deliver_thumb(
             &mut app,
             GalleryKind::Home,
@@ -11674,8 +11783,14 @@ mod tests {
             let (_, search) = measure_and_render(&app, &mut renderer, wide, None, &[]);
             capture("search-wide.png", wide, &search);
             let _ = app.update(Message::Navigate(Route::Settings));
-            let (_, settings) = measure_and_render(&app, &mut renderer, wide, None, &[]);
-            capture("settings-wide.png", wide, &settings);
+            for (name, size) in [
+                ("settings-wide.png", Size::new(1320.0, 840.0)),
+                ("settings-compact.png", compact),
+            ] {
+                let _ = app.update(Message::WindowResized(size));
+                let (_, settings) = measure_and_render(&app, &mut renderer, size, None, &[]);
+                capture(name, size, &settings);
+            }
             let _ = app.update(Message::Navigate(Route::Home));
             let _ = app.update(Message::WindowResized(compact));
         }
@@ -11717,6 +11832,26 @@ mod tests {
         assert!(
             has_selected_tile_border,
             "expected #F5F5F7 selected-tile border in screenshot"
+        );
+        let art_span = |color: [u8; 4]| {
+            home_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter_map(|(index, pixel)| {
+                    (*pixel == color).then_some(index % compact.width as usize)
+                })
+                .fold((usize::MAX, 0), |(left, right), x| {
+                    (left.min(x), right.max(x))
+                })
+        };
+        let portrait = art_span([240, 240, 236, 255]);
+        let landscape = art_span([224, 144, 32, 255]);
+        assert!(portrait.1 > portrait.0 && landscape.1 > landscape.0);
+        assert!(
+            portrait.0.abs_diff(landscape.0) <= 5 && portrait.1.abs_diff(landscape.1) <= 5,
+            "first column aligns across rows with different source ratios: {portrait:?} vs {landscape:?}"
         );
 
         // Scenario: Compact 720x370 Detail view keeps Back & primary "Save original" visible above fold
@@ -11920,7 +12055,7 @@ mod tests {
         assert!(app.search_filters_draft.is_none());
         let q = app.search.controller.query_for_page(1);
         assert_eq!(q.q.as_deref(), Some("forest"));
-        assert_eq!(q.atleast, Some(Dimensions::new(1920, 1080)));
+        assert_eq!(q.atleast, None);
         assert_eq!(q.resolutions, vec![Dimensions::new(2560, 1440)]);
         assert_eq!(q.ratios, vec![AspectRatio::new("16x9")]);
         assert_eq!(q.colors.as_deref(), Some("3366aa"));
@@ -11957,12 +12092,26 @@ mod tests {
                 > 0
         );
         assert_eq!(app.search.controller.generation(), gen_inline + 1);
+        let _ = app.update(Message::SearchSelectSorting(Sorting::Relevance));
+        assert_eq!(app.search.controller.generation(), gen_inline + 1);
+        assert_eq!(
+            app.search.controller.effective_sorting(),
+            Sorting::DateAdded
+        );
+        let _ = app.update(Message::SearchQueryChanged("forest".into()));
         assert!(
             app.update(Message::SearchSelectSorting(Sorting::Relevance))
                 .units()
                 > 0
         );
-        assert_eq!(app.search.controller.generation(), gen_inline + 2);
+        assert_eq!(
+            app.search.controller.effective_sorting(),
+            Sorting::Relevance
+        );
+        assert_eq!(
+            app.search.controller.query_for_page(1).q.as_deref(),
+            Some("forest")
+        );
     }
 
     #[test]
@@ -14486,6 +14635,26 @@ mod tests {
         assert!(!app.toast.as_ref().unwrap().life.is_held());
     }
 
+    #[test]
+    fn settings_cards_fill_the_scroll_viewport_at_compact_and_wide_sizes() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let _ = app.update(Message::Navigate(Route::Settings));
+        let settings_id = Id::new(views::settings::SCROLL_ID);
+
+        for size in [Size::new(720.0, 370.0), Size::new(1320.0, 840.0)] {
+            let _ = app.update(Message::WindowResized(size));
+            let (_, viewport, content) = scrollable_bounds(&app, size)
+                .into_iter()
+                .find(|(id, _, _)| id.as_ref() == Some(&settings_id))
+                .expect("Settings scrollable");
+            assert!(
+                (viewport.width - content.width).abs() < 0.5,
+                "Settings content must fill the viewport at {size:?}: {viewport:?}, {content:?}"
+            );
+        }
+    }
+
     /// Lays out `app.view()` at `size` and returns every scrollable's (id, bounds, content bounds).
     fn scrollable_bounds(
         app: &WalloraApp,
@@ -15284,6 +15453,42 @@ mod tests {
             Id::new("settings-framing-cover"),
             Id::new("settings-framing-contain")
         ));
+    }
+
+    #[test]
+    fn sidebar_slide_reverses_and_stops_requesting_frames() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        app.ui_prefs.reduce_motion = Some(false);
+        app.apply_layout_metrics(Size::new(1280.0, 800.0));
+        let start = Instant::now();
+        assert_eq!(app.sidebar_progress(), 1.0);
+        assert!(!app.subscription_wants_frames());
+
+        let _ = app.toggle_sidebar_at(start);
+        assert!(!app.layout.sidebar_visible);
+        let halfway = start + motion::exit_of(motion::MEDIUM) / 2;
+        let _ = app.update(Message::AnimationTick(halfway));
+        let closing = app.sidebar_progress();
+        assert!(closing > 0.0 && closing < 1.0 && app.subscription_wants_frames());
+
+        let _ = app.toggle_sidebar_at(halfway);
+        assert!(app.layout.sidebar_visible);
+        assert_eq!(app.sidebar_progress(), closing);
+        let next_frame = halfway + Duration::from_millis(20);
+        let _ = app.update(Message::AnimationTick(next_frame));
+        assert!(app.sidebar_progress() > closing);
+        let _ = app.update(Message::AnimationTick(halfway + motion::MEDIUM));
+        assert_eq!(app.sidebar_progress(), 1.0);
+        assert!(!app.subscription_wants_frames());
+
+        let _ = app.toggle_sidebar_at(halfway + motion::MEDIUM);
+        let _ = app.update(Message::ToggleReduceMotion(true));
+        assert_eq!(app.sidebar_progress(), 0.0);
+        assert!(!app.subscription_wants_frames());
+        let _ = app.update(Message::ToggleSidebar);
+        assert_eq!(app.sidebar_progress(), 1.0);
+        assert!(!app.subscription_wants_frames());
     }
 
     #[test]

@@ -21,9 +21,7 @@ use crate::widgets::scroll_chain::page_scroller;
 use crate::widgets::thumbnail::{self, TILE_CARD_H, ThumbnailCardProps, ThumbnailViewState};
 
 pub const TILE_GAP: f32 = 14.0;
-pub const GRID_PADDING: f32 = 10.0;
-/// Horizontal spacing within a Photos-style contact sheet; row pitch/keyboard navigation use TILE_GAP.
-const CONTACT_SEAM: f32 = 5.0;
+pub const GRID_PADDING: f32 = crate::theme::glass::PANE_INSET;
 pub const SCROLLBAR_RESERVE: f32 = 10.0;
 pub const OVERSCAN_ROWS: usize = 1;
 pub const INFINITE_SCROLL_ROWS_THRESHOLD: f32 = 2.0;
@@ -442,49 +440,7 @@ impl GridMetrics {
     }
 }
 
-/// Justify a row's photo wells by the real aspect of each source. Use a fixed row height
-/// and item count so paging, vertical virtualization and arrow-key neighbour indices stay stable.
-/// Only a full row spans the sheet: a single final photo never balloons to the window width.
-fn contact_widths(same_width: f32, aspects: &[f32]) -> Vec<f32> {
-    let n = aspects.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let minimum = 160.0;
-    if n == 1 {
-        return vec![same_width.max(minimum)];
-    }
-    let budget =
-        same_width.max(minimum) * n as f32 + (TILE_GAP - CONTACT_SEAM) * n.saturating_sub(1) as f32;
-    let weights: Vec<f32> = aspects
-        .iter()
-        .map(|&a| {
-            if a.is_finite() && a > 0.0 {
-                a.clamp(0.60, 2.6)
-            } else {
-                1.6
-            }
-        })
-        .collect();
-    let mut remaining = budget;
-    let mut weight: f32 = weights.iter().sum();
-    let mut widths = vec![0.0; n];
-    // Reserve the caption's minimum first for portraits that otherwise would get squeezed out.
-    while let Some(i) =
-        (0..n).find(|&i| widths[i] == 0.0 && remaining * weights[i] / weight < minimum)
-    {
-        widths[i] = minimum;
-        remaining -= minimum;
-        weight -= weights[i];
-    }
-    for (w, aspect) in widths.iter_mut().zip(weights) {
-        if *w == 0.0 {
-            *w = remaining * aspect / weight;
-        }
-    }
-    widths
-}
-
+/// State shared by gallery routes that render equal-width tiles.
 pub struct GalleryGridView<'a, F>
 where
     F: Fn(&Wallpaper) -> ThumbnailViewState<'a>,
@@ -555,13 +511,8 @@ where
     for r in first_row..=last_row {
         let start = r * cols;
         let row_items = &state.items[start..(start + cols).min(state.items.len())];
-        let aspects: Vec<f32> = row_items
-            .iter()
-            .map(|wallpaper| wallpaper.dimension_x as f32 / wallpaper.dimension_y as f32)
-            .collect();
-        let widths = contact_widths(tile_w, &aspects);
-        let mut r_row = row![].spacing(CONTACT_SEAM);
-        for (c, (wallpaper, width)) in row_items.iter().zip(widths).enumerate() {
+        let mut r_row = row![].spacing(TILE_GAP);
+        for (c, wallpaper) in row_items.iter().enumerate() {
             let idx = start + c;
             let thumb_state = (state.thumbnail_state)(wallpaper);
             let is_hovered = state.hovered == Some(idx);
@@ -573,7 +524,7 @@ where
                 state: thumb_state,
                 selected: state.selected == Some(idx),
                 hovered: is_hovered,
-                width,
+                width: tile_w,
                 height: tile_h,
                 hover_scale: tile_scale,
                 tile_fit_cover: state.tile_fit_cover,
@@ -750,7 +701,7 @@ fn search_loading_sheet<'a>(metrics: &GridMetrics, native_backdrop: bool) -> Ele
     .style(crate::theme::reading_tint_style(native_backdrop));
     let mut sheet = column![label].spacing(8);
     for _ in 0..rows {
-        let mut placeholders = row![].spacing(CONTACT_SEAM);
+        let mut placeholders = row![].spacing(TILE_GAP);
         for _ in 0..columns {
             // Static by design: no shimmer, thumbnail URLs, modelled percentage or focus stops.
             let shape = container(Space::new().width(Length::Fill).height(Length::Fill))
@@ -970,20 +921,6 @@ mod tests {
         assert_eq!(skeleton_shape(&m), (m.columns(), 1));
         m.set_window_size(1600.0, 900.0);
         assert_eq!(skeleton_shape(&m), (m.columns(), 2));
-    }
-
-    #[test]
-    fn justified_sheet_respects_photo_aspects_floor_and_an_incomplete_last_row() {
-        let full = contact_widths(310.0, &[0.6, 1.6, 2.5]);
-        assert!((full[0] - 160.0).abs() < 0.01);
-        assert!(full[2] > full[1] + 80.0);
-        let row_width: f32 = full.iter().sum::<f32>() + 2.0 * CONTACT_SEAM;
-        assert!((row_width - (3.0 * 310.0 + 2.0 * TILE_GAP)).abs() < 0.01);
-        assert_eq!(contact_widths(310.0, &[1.7]), vec![310.0]);
-        let unknown = contact_widths(200.0, &[0.0, f32::NAN, f32::INFINITY]);
-        assert!(unknown.iter().all(|&w| w.is_finite() && w >= 160.0));
-        assert!((unknown[0] - unknown[2]).abs() < 0.01);
-        assert!(contact_widths(310.0, &[]).is_empty());
     }
 
     #[test]

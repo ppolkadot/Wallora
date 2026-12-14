@@ -159,6 +159,8 @@ pub mod glass {
     pub const RADIUS_CONTROL: f32 = 999.0;
     /// Gap between floating chrome and the window edge.
     pub const FLOAT_INSET: f32 = 10.0;
+    /// Shared leading edge for page titles, gallery tiles and pane contents.
+    pub const PANE_INSET: f32 = 10.0;
     /// Radius of a child nested inside a rounded parent so the corners stay concentric.
     pub const fn concentric_radius(parent: f32, padding: f32) -> f32 {
         let radius = parent - padding;
@@ -180,7 +182,7 @@ pub mod glass {
     pub const HUD_BODY_ALPHA: f32 = 0.965;
     /// Body opacity of a floating overlay whose backdrop is really blurred. Dense text still
     /// reads at 4.5:1 over the brightest tile because the blurred pixels sit under this tint.
-    pub const BLUR_BODY_ALPHA: f32 = 0.95;
+    pub const BLUR_BODY_ALPHA: f32 = 0.93;
     /// Reach of the in-app backdrop blur, in logical pixels.
     pub const BLUR_RADIUS: f32 = 24.0;
     /// Scrim dimming the shell under a sheet.
@@ -207,9 +209,11 @@ pub mod glass {
 
     /// Opacity of the root ambient layer when the window surface is truly translucent. The
     /// rail gaps and gallery canvas see the DWM material through this layer alone.
-    pub const AMBIENT_ALPHA_DWM: f32 = 0.40;
+    pub const AMBIENT_ALPHA_DWM: f32 = 0.60;
     /// Minimum text-bearing tint over the ambient layer, allowing a white DWM backdrop.
-    pub const NATIVE_PANEL_ALPHA: f32 = 0.91;
+    pub const NATIVE_PANEL_ALPHA: f32 = 0.85;
+    /// Standalone captions and status strips may sit directly over bright content.
+    pub const TEXT_TINT_ALPHA: f32 = 0.91;
     // Quad-glass for controls that live inside a glass parent (no glass on glass). Colours are
     // sRGB with straight alpha.
     pub const CONTROL_FILL_IDLE: f32 = 0.10;
@@ -552,11 +556,25 @@ pub fn reading_tint_style(native_backdrop: bool) -> impl Fn(&Theme) -> container
     move |_| {
         if native_backdrop {
             container::Style::default().background(Color {
-                a: glass::NATIVE_PANEL_ALPHA,
+                a: glass::TEXT_TINT_ALPHA,
                 ..palette::CANVAS
             })
         } else {
             container::Style::default()
+        }
+    }
+}
+
+pub fn reading_pane_style(native_backdrop: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let style = container::Style::default().border(iced::border::rounded(glass::RADIUS_CARD));
+        if native_backdrop {
+            style.background(Color {
+                a: glass::NATIVE_PANEL_ALPHA,
+                ..palette::CANVAS
+            })
+        } else {
+            style
         }
     }
 }

@@ -264,7 +264,7 @@ pub fn view<'a>(props: ThumbnailCardProps<'a>) -> Element<'a, Message> {
     // Photos-style captions sit on the canvas with a local tint over native glass. A filename
     // is the quick-open action. Selecting the photo still selects the item for the inspector.
     let compact_line = h < 180.0 && w >= 275.0;
-    let caption_height = if compact_line { 28.0 } else { 41.0 };
+    let caption_height = if compact_line { 30.0 } else { 44.0 };
     let (purity, tint) = purity_badge(props.wallpaper.purity);
     let category = match props.wallpaper.category {
         Category::General => "General",
@@ -347,10 +347,14 @@ pub fn view<'a>(props: ThumbnailCardProps<'a>) -> Element<'a, Message> {
     let caption = container(caption)
         .width(Length::Fill)
         .height(caption_height)
-        .padding([0, 4])
+        .padding([0.0, crate::theme::glass::PANE_INSET])
         .align_left(Length::Fill)
         .center_y(caption_height)
-        .style(crate::theme::reading_tint_style(!props.solid_fallback));
+        .style(move |theme| {
+            let mut style = crate::theme::reading_tint_style(!props.solid_fallback)(theme);
+            style.border.radius = iced::border::bottom(8.0);
+            style
+        });
     let mut preview = stack![artwork].width(Length::Fill).height(Length::Fill);
     if (props.always_show_meta || props.selected || props.hovered)
         && !matches!(props.state, ThumbnailViewState::Failed { .. })
@@ -696,8 +700,8 @@ mod tests {
                     .expect("permanent fact");
                 if wanted.starts_with('#') || (h >= 180.0 && wanted.starts_with("1920")) {
                     assert!(
-                        r.x <= 6.0,
-                        "filename and wide metadata start at the image edge: {r:?}"
+                        (r.x - crate::theme::glass::PANE_INSET).abs() <= 1.0,
+                        "filename and resolution follow the caption inset: {r:?}"
                     );
                 }
                 assert!(

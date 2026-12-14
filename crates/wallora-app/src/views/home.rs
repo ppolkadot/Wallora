@@ -202,9 +202,7 @@ where
         thumbnail_state: state.thumbnail_state,
     });
 
-    let header = container(header)
-        .width(Length::Fill)
-        .style(crate::theme::reading_tint_style(!state.solid_fallback));
+    let header = super::gallery_header(header, state.compact_height, !state.solid_fallback);
     let mut page = column![header, grid]
         .spacing(if state.compact_height { 8 } else { 12 })
         .width(Length::Fill)

@@ -851,11 +851,14 @@ pub fn view<'a>(state: SettingsViewState<'a>) -> Element<'a, Message> {
     }
     let scroller = page_scroller(
         Id::new(SCROLL_ID),
-        scrollable(container(body).max_width(980).width(Length::Fill))
-            .id(Id::new(SCROLL_ID))
-            .on_scroll(|_| Message::SettingsScrolled)
-            .style(slim_scrollable_style())
-            .height(Length::Fill),
+        scrollable(container(body).width(Length::Fill).padding(iced::Padding {
+            right: crate::widgets::gallery_grid::SCROLLBAR_RESERVE,
+            ..iced::Padding::ZERO
+        }))
+        .id(Id::new(SCROLL_ID))
+        .on_scroll(|_| Message::SettingsScrolled)
+        .style(slim_scrollable_style())
+        .height(Length::Fill),
     );
     column![
         header,
