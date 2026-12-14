@@ -321,15 +321,23 @@ impl SearchTerms {
 
     pub fn is_empty(&self) -> bool {
         match self {
-            Self::Raw(text) => text.is_empty(),
+            Self::Raw(text) => text.trim().is_empty(),
             Self::Tokens(tokens) => tokens.is_empty(),
         }
+    }
+
+    /// Wallhaven's relevance results need a term to rank. Exclusions still filter
+    /// a listing, even when they are the only tokens in the query.
+    pub fn supports_relevance(&self) -> bool {
+        self.tokens()
+            .iter()
+            .any(|token| !matches!(token, QueryToken::ExcludeTag(_)))
     }
 
     /// `q` for [`crate::domain::SearchQuery`]: `None` when there is nothing to search for.
     pub fn to_param(&self) -> Option<String> {
         let rendered = self.render();
-        (!rendered.is_empty()).then_some(rendered)
+        (!rendered.trim().is_empty()).then_some(rendered)
     }
 }
 

@@ -779,7 +779,6 @@ mod tests {
                 inspector_open: true,
                 backdrop_mode: BackdropMode::Mica,
                 reduce_motion: Some(false),
-                macos_traffic_lights: false,
             },
         };
         store.save_local_preferences(&prefs).unwrap();

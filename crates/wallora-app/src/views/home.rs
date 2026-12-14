@@ -1,4 +1,4 @@
-use iced::widget::{Id, container, row, scrollable, text};
+use iced::widget::{Id, Space, container, row, rule, scrollable, text};
 use iced::{Alignment, Element, Length, widget::column};
 use wallora_core::domain::{TopRange, Wallpaper};
 use wallora_core::services::{
@@ -7,20 +7,22 @@ use wallora_core::services::{
 
 use crate::icons::Icon;
 use crate::message::{GalleryKind, Message};
-use crate::theme::{
-    FONT_MEDIUM, FONT_MONO, FONT_SEMIBOLD, bento_card_style, palette, slim_scrollable_style,
-};
+use crate::theme::{FONT_SEMIBOLD, glass, palette, slim_scrollable_style, subtle_rule_style};
 use crate::views::top_range_label;
 use crate::widgets::apple_chrome::{
-    SegmentedItem, handoff_disclosure_row, segmented_control, toolbar_pill_button,
+    SegmentedItem, handoff_disclosure_row, segmented_control, toolbar_icon_button,
+    toolbar_pill_button,
 };
 use crate::widgets::gallery_grid::{self, GalleryGridView, GridMetrics};
+use crate::widgets::glass_shader::{GlassCtx, glass_panel};
 use crate::widgets::thumbnail::ThumbnailViewState;
 
-/// Maximum height of the expanded "On Wallhaven" links drawer before it scrolls internally.
+/// Maximum height of the expanded "Feed links" links drawer before it scrolls internally.
 pub const HOME_LINKS_DRAWER_MAX: f32 = 200.0;
 /// Short windows get a smaller drawer so the gallery keeps a usable viewport.
 pub const HOME_LINKS_DRAWER_MAX_COMPACT: f32 = 72.0;
+/// Chrome around the compact links drawer: card padding plus the gaps above and below it.
+pub const LINKS_DRAWER_CHROME: f32 = 20.0;
 
 pub const ALL_TOP_RANGES: [TopRange; 7] = [
     TopRange::OneDay,
@@ -47,11 +49,14 @@ where
     pub tile_fit_cover: bool,
     pub always_show_meta: bool,
     pub solid_fallback: bool,
+    pub glass: GlassCtx,
     pub is_guest: bool,
     pub offline_cached_visible: bool,
     pub site_gaps_expanded: bool,
     pub compact_height: bool,
     pub compact_width: bool,
+    /// Tallest the compact links drawer may grow (see `views::compact_drawer_max`).
+    pub compact_links_drawer_max: f32,
     pub thumbnail_state: F,
 }
 
@@ -64,64 +69,84 @@ where
     let is_toplist = matches!(active_view, DiscoveryView::Toplist { .. });
     let is_random = matches!(active_view, DiscoveryView::Random);
 
+    let compact = state.compact_width || state.compact_height;
+    // A source and a scope, not a splash header. The unpainted content area is reserved for photos.
     let feed_tabs = segmented_control(
         vec![
             SegmentedItem {
                 id: Id::new("home-tab-latest"),
                 label: "Latest",
-                icon: Some(Icon::Sparkles),
+                icon: None,
                 active: is_latest,
                 message: Message::HomeSelectLatest,
             },
             SegmentedItem {
                 id: Id::new("home-tab-toplist"),
                 label: "Toplist",
-                icon: Some(Icon::Flame),
+                icon: None,
                 active: is_toplist,
                 message: Message::HomeSelectToplist,
             },
             SegmentedItem {
                 id: Id::new("home-tab-random"),
                 label: "Random",
-                icon: Some(Icon::Shuffle),
+                icon: None,
                 active: is_random,
                 message: Message::HomeSelectRandom,
             },
         ],
-        state.compact_width || state.compact_height,
+        compact,
     );
-
-    let refresh_label = if is_random { "New Random" } else { "Refresh" };
-    let refresh_btn = toolbar_pill_button(
+    let roomy = !state.compact_height && state.metrics.avail_width >= 630.0;
+    let refresh_btn = toolbar_icon_button(
         Id::new("home-refresh"),
-        Icon::Refresh,
-        refresh_label,
+        if is_random {
+            Icon::Shuffle
+        } else {
+            Icon::Refresh
+        },
+        if is_random {
+            "Shuffle wallpapers"
+        } else {
+            "Refresh feed"
+        },
         false,
         Some(Message::GalleryRefresh(GalleryKind::Home)),
     );
-
-    let mut title_row = row![
-        text("Browse")
-            .size(if state.compact_height { 19 } else { 22 })
-            .font(FONT_SEMIBOLD)
-            .color(palette::TEXT_PRIMARY),
-        feed_tabs,
-        refresh_btn,
-    ]
-    .spacing(if state.compact_width { 8 } else { 12 })
-    .align_y(Alignment::Center);
-
-    if let Some(total) = state.controller.total() {
-        title_row = title_row.push(
-            text(format!("{total} results"))
-                .size(12)
-                .font(FONT_MONO)
-                .color(palette::TEXT_SECONDARY),
-        );
-    }
-
-    let mut header = column![title_row.wrap().vertical_spacing(6)].spacing(8);
-
+    let gaps_toggle = toolbar_pill_button(
+        Id::new("home-site-gaps-toggle"),
+        Icon::ExternalLink,
+        if state.site_gaps_expanded {
+            "Hide feed links"
+        } else {
+            "Feed links"
+        },
+        state.site_gaps_expanded,
+        Some(Message::HomeToggleSiteGaps),
+    );
+    let rail: Element<'a, Message> = if roomy {
+        row![
+            text("Browse")
+                .size(23)
+                .font(FONT_SEMIBOLD)
+                .color(palette::TEXT_PRIMARY),
+            Space::new().width(Length::Fill),
+            feed_tabs,
+            refresh_btn,
+            gaps_toggle
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        row![feed_tabs, refresh_btn, gaps_toggle]
+            .spacing(5)
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(4)
+            .into()
+    };
+    let mut header = column![rail].spacing(if roomy { 8 } else { 4 });
     if let DiscoveryView::Toplist { range } = active_view {
         let range_items: Vec<SegmentedItem<'_, Message>> = ALL_TOP_RANGES
             .into_iter()
@@ -136,7 +161,7 @@ where
         let range_row = row![
             text("Range")
                 .size(12)
-                .font(FONT_MEDIUM)
+                .font(FONT_SEMIBOLD)
                 .color(palette::TEXT_SECONDARY),
             segmented_control(range_items, true),
         ]
@@ -145,6 +170,10 @@ where
         .wrap()
         .vertical_spacing(6);
         header = header.push(range_row);
+    }
+
+    if roomy {
+        header = header.push(rule::horizontal(1).style(subtle_rule_style()));
     }
 
     let grid = gallery_grid::view(GalleryGridView {
@@ -165,7 +194,7 @@ where
         tile_fit_cover: state.tile_fit_cover,
         always_show_meta: state.always_show_meta,
         solid_fallback: state.solid_fallback,
-        empty_message: "No wallpapers returned for this feed.",
+        empty_message: "No wallpapers in this feed",
         show_account_shortcut_on_unauthorized: state.is_guest,
         offline_cached_visible: state.offline_cached_visible,
         similarity_handoff_id: None,
@@ -173,31 +202,15 @@ where
         thumbnail_state: state.thumbnail_state,
     });
 
-    let toggle_label = if state.site_gaps_expanded {
-        "Hide links"
-    } else {
-        "On Wallhaven"
-    };
-    let mut gaps_col = column![
-        row![
-            text("Official API scope — extra web tools open on wallhaven.cc")
-                .size(12)
-                .color(palette::TEXT_SECONDARY)
-                .width(Length::Fill),
-            toolbar_pill_button(
-                Id::new("home-site-gaps-toggle"),
-                Icon::ExternalLink,
-                toggle_label,
-                state.site_gaps_expanded,
-                Some(Message::HomeToggleSiteGaps),
-            ),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(8);
+    let header = super::gallery_header(header, state.compact_height, !state.solid_fallback);
+    let mut page = column![header, grid]
+        .spacing(if state.compact_height { 8 } else { 12 })
+        .width(Length::Fill)
+        .height(Length::Fill);
 
+    // Only an open drawer uses a second material plane; keep the whole grid free when closed.
     if state.site_gaps_expanded {
+        let card_width = (state.metrics.avail_width - 32.0).clamp(160.0, 320.0);
         let hot_handoff = UnsupportedFeature::HotSorting.hand_off();
         let mut cards = row![
             container(handoff_disclosure_row(
@@ -207,7 +220,7 @@ where
                 hot_handoff.label,
                 Message::OpenUnsupportedFeature(UnsupportedFeature::HotSorting),
             ))
-            .width(Length::Fixed(320.0))
+            .width(Length::Fixed(card_width))
         ]
         .spacing(10);
 
@@ -220,38 +233,32 @@ where
                     action.label(),
                     Message::OpenSiteGap(action),
                 ))
-                .width(Length::Fixed(320.0)),
+                .width(Length::Fixed(card_width)),
             );
         }
 
         // Bounded drawer: the links scroll inside a capped height so expanding them can never
         // squeeze the gallery viewport away (it previously shrank to ~0 px on short windows).
         let drawer_max = if state.compact_height {
-            HOME_LINKS_DRAWER_MAX_COMPACT
+            state.compact_links_drawer_max
         } else {
             HOME_LINKS_DRAWER_MAX
         };
-        gaps_col = gaps_col.push(
-            container(
-                scrollable(cards.wrap().vertical_spacing(8))
-                    .style(slim_scrollable_style())
-                    .height(Length::Shrink),
-            )
-            .max_height(drawer_max),
+        let drawer = crate::widgets::scroll_chain::smooth(
+            scrollable(cards.wrap().vertical_spacing(8))
+                .style(slim_scrollable_style())
+                .height(Length::Shrink),
         );
+        let panel = glass_panel(
+            container(container(drawer).max_height(drawer_max))
+                .padding([6, 10])
+                .width(Length::Fill),
+            state.glass,
+        )
+        .radius(glass::RADIUS_CARD)
+        .large(false)
+        .shadows(glass::SHADOW_CARD);
+        page = page.push(panel);
     }
-
-    let gaps_card = container(gaps_col)
-        .padding([
-            if state.compact_height { 6 } else { 8 },
-            if state.compact_width { 10 } else { 14 },
-        ])
-        .width(Length::Fill)
-        .style(bento_card_style());
-
-    column![header, grid, gaps_card]
-        .spacing(if state.compact_height { 8 } else { 12 })
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    page.into()
 }

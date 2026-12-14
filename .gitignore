@@ -4,6 +4,7 @@
 /target
 
 # AI assistant and agent tooling
+/.agents/
 .claude/
 .codex/
 .cursor/

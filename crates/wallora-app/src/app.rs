@@ -7,12 +7,9 @@ use iced::futures::SinkExt;
 use iced::task::Handle;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::{
-    Id, Space, button, column, container, image as iced_image, mouse_area, row, rule, scrollable,
-    text,
+    Id, Space, button, column, container, image as iced_image, mouse_area, row, scrollable, text,
 };
-use iced::{
-    Alignment, Animation, Background, Color, Element, Length, Size, Subscription, Task, Theme,
-};
+use iced::{Alignment, Animation, Color, Element, Length, Size, Subscription, Task, Theme};
 use wallora_core::domain::{
     BackdropMode, BrowseDefaults, CacheCapError, Category, CredentialStore,
     DEFAULT_CACHE_CAP_BYTES, HARD_MAX_CACHE_CAP_BYTES, MAX_TILE_TARGET_WIDTH_PX,
@@ -30,11 +27,11 @@ use wallora_core::services::{
     ApplyOutcome, CollectionItemsRequest, CollectionListOutcome, CollectionListRequest,
     CollectionUnsupportedAction, CollectionsController, DetailUnsupportedAction,
     DiscoveryController, DiscoveryFilters, DiscoveryStatus, DiscoveryView, DownloadError,
-    DownloadRequest, FilePublisher, ImageGuard, ImageGuardError, ImagePipeline, ImagePipelineError,
-    ImageRequest, ImageSource, NoticeLevel, OriginalDownloader, PREVIEW_MAX_PIXELS,
-    PREVIEW_MAX_SIDE, PageRequest, ProfileTagUnsupportedAction, ScopedResponse, SessionManager,
-    SessionNotice, SignInCommitOutcome, SignInError, SiteGapAction, TagLoadRequests,
-    TagMetadataOutcome, TagMetadataRequest, TagMetadataStatus, TagPageController,
+    DownloadOutcome, DownloadRequest, FilePublisher, ImageGuard, ImageGuardError, ImagePipeline,
+    ImagePipelineError, ImageRequest, ImageSource, NoticeLevel, OriginalDownloader,
+    PREVIEW_MAX_PIXELS, PREVIEW_MAX_SIDE, PageRequest, ProfileTagUnsupportedAction, ScopedResponse,
+    SessionManager, SessionNotice, SignInCommitOutcome, SignInError, SiteGapAction,
+    TagLoadRequests, TagMetadataOutcome, TagMetadataRequest, TagMetadataStatus, TagPageController,
     UnsupportedFeature, UploaderController, fetch_account_refresh, fetch_collection_items,
     fetch_page, fetch_tag_metadata, fetch_user_collections, load_uncached, probe_sign_in,
     selectable_purity,
@@ -44,12 +41,12 @@ use wallora_core::util::default_download_filename;
 use wallora_windows::{WindowsCredentialStore, WindowsFilePublisher};
 
 use crate::cache_host::CacheHost;
+use crate::hud::{self, Expiry, HudLife, HudPhase, HudSource, HudTicket};
 use crate::icons::{Icon, icon};
-use crate::message::{GalleryKind, Message, ProxyModeChoice, Route};
+use crate::message::{BareShortcut, GalleryKind, Message, ProxyModeChoice, Route};
 use crate::theme::{
-    FONT_MEDIUM, FONT_REGULAR, FONT_SEMIBOLD, SurfaceAppearance, canvas_backdrop_style,
-    floating_sheet_style, palette, pill_button_style, secondary_button_style, sidebar_style,
-    subtle_rule_style, toolbar_style, wallora_theme,
+    FONT_MEDIUM, FONT_SEMIBOLD, GlassAppearance, GlassInputs, font_for_size, glass, palette,
+    pill_button_style, secondary_button_style, wallora_high_contrast_theme, wallora_theme,
 };
 use crate::views;
 use crate::views::collections::COLLECTIONS_SIDEBAR_WIDTH;
@@ -62,15 +59,22 @@ use crate::views::settings::{
     describe_cache_cap_error, format_cap_gb, format_size, parse_cache_cap_gb,
 };
 use crate::widgets::apple_chrome::{
-    CAPTION_TARGET_SIZE, HudLevel, apple_spring_easing, dynamic_island_hud, handoff_disclosure_row,
-    sidebar_nav_item, toolbar_icon_button, toolbar_pill_button, traffic_lights, window_drag_bar,
+    CAPTION_TARGET_SIZE, HudLevel, SegmentedItem, TrafficPlacement, apple_spring_easing,
+    dynamic_island_hud, handoff_disclosure_row, segmented_control, sidebar_nav_item,
+    toolbar_icon_button, toolbar_pill_button, traffic_lights, window_drag_bar,
     window_resize_handles, zoom_slider_pill,
 };
-use crate::widgets::focus::{ViewFrame, focusable_button, focusable_button_with_radius};
+use crate::widgets::focus::{ViewFrame, focusable_button_with_radius};
 use crate::widgets::gallery_grid::{
     GridKey, GridMetrics, LayoutMetrics, SIDEBAR_WIDTH, ShellBreakpoint,
 };
-use crate::widgets::spotlight::{SpotlightViewState, shortcut_help_overlay, spotlight_overlay};
+use crate::widgets::glass_shader::{self, GlassCtx, ambient_backdrop, glass_panel};
+use crate::widgets::motion;
+use crate::widgets::reveal::Reveal;
+use crate::widgets::scroll_chain::{ScrollRequest, scroll_request};
+use crate::widgets::spotlight::{
+    SpotlightViewState, sheet_card, shortcut_help_overlay, spotlight_overlay,
+};
 use crate::widgets::thumbnail::{LoadedThumbnail, ThumbnailViewState, select_thumbnail_url};
 
 const MAX_RESIDENT_THUMBNAILS: usize = 256;
@@ -78,16 +82,22 @@ const MAX_RESIDENT_THUMBNAILS: usize = 256;
 /// The count cap alone let large `orig`-size thumbnails grow memory without bound.
 const MAX_RESIDENT_THUMBNAIL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_NAV_STACK: usize = 32;
+/// A few recent outcomes keep a late detached save from replacing the selected tile's feedback.
+const MAX_INSPECTOR_SAVE_RESULTS: usize = 8;
 /// Uniform padding of the expanded sidebar column.
 const SIDEBAR_PADDING: f32 = 12.0;
-/// How long an informational toast stays fully visible before fading.
-const TOAST_INFO_DURATION: Duration = Duration::from_millis(3500);
-/// Warnings and errors stay longer; the owning view keeps any actionable error state.
-const TOAST_ALERT_DURATION: Duration = Duration::from_secs(7);
+/// Inset of the sidebar title row inside its glass panel. Together with `FLOAT_INSET` it equals
+/// `SIDEBAR_PADDING`, so the window controls sit at the native window position.
+const SIDEBAR_TITLE_INSET: f32 = 2.0;
+const UNIFIED_TITLEBAR_HEIGHT: f32 = 52.0;
 /// Tile-width changes persist once the slider has been still this long.
 const TILE_WIDTH_PERSIST_DELAY: Duration = Duration::from_millis(400);
-/// Fade-out length once a toast expires (skipped under reduced motion).
-const TOAST_FADE_DURATION: Duration = Duration::from_millis(240);
+
+/// A minimized Windows window reports a tiny client size (about 160x28), far below the 640x360
+/// minimum a user can resize to.
+fn size_is_minimized(size: Size) -> bool {
+    size.width < 300.0 || size.height < 200.0
+}
 
 impl Drop for WalloraApp {
     /// Iced drops the application on every exit path (custom red button, native X, Alt+F4,
@@ -99,37 +109,51 @@ impl Drop for WalloraApp {
     }
 }
 
-/// One full-width row in the compact overflow menu.
-fn compact_menu_item<'a>(
-    id: &'static str,
-    glyph: Icon,
-    label: &'a str,
-    on_press: Message,
-) -> Element<'a, Message> {
-    focusable_button(
-        Id::new(id),
-        button(
-            row![
-                icon(glyph, 14.0, palette::TEXT_SECONDARY),
-                text(label).size(13).font(FONT_REGULAR),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding([7, 12])
-        .width(Length::Fill)
-        .style(pill_button_style(false)),
-        Some(on_press),
-    )
-}
-
 /// A transient HUD message with its own identity so expiry timers never hit a newer toast.
 #[derive(Debug, Clone)]
 struct Toast {
-    id: u64,
+    life: HudLife,
     level: HudLevel,
     message: String,
-    fade_started: Option<Instant>,
+}
+
+/// Expiry state for the session's current notice. The notice text itself stays in the session.
+struct NoticeHud {
+    revision: u64,
+    life: HudLife,
+}
+
+/// Direction a route change slides: -1 when it returns to the page the back stack pointed at,
+/// +1 for everything else (deeper pages and sibling tabs).
+fn route_direction(back_target: Option<&Route>, new_route: &Route) -> f32 {
+    if back_target == Some(new_route) {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+fn hud_level_for(level: NoticeLevel) -> HudLevel {
+    match level {
+        NoticeLevel::Info => HudLevel::Info,
+        NoticeLevel::Warning => HudLevel::Warning,
+        NoticeLevel::Error => HudLevel::Error,
+    }
+}
+
+fn hud_visible_for(level: HudLevel) -> Duration {
+    match level {
+        HudLevel::Info => hud::INFO_VISIBLE,
+        HudLevel::Warning | HudLevel::Error => hud::ALERT_VISIBLE,
+    }
+}
+
+/// A plain timer: it fires without animation frames, in any window state.
+fn schedule_hud(ticket: HudTicket, delay: Duration) -> Task<Message> {
+    // The sleep is created lazily inside the future so it binds to the runtime that polls it.
+    Task::perform(async move { tokio::time::sleep(delay).await }, move |()| {
+        Message::HudTimer(ticket)
+    })
 }
 
 struct InFlight {
@@ -243,6 +267,13 @@ fn reset_scroll_task(scrollable_id: &Id, metrics: &mut GridMetrics) -> Task<Mess
     } else {
         Task::none()
     }
+}
+
+/// Hands a scroll request to the page's `ScrollChain` and wakes the UI so it starts next frame.
+fn glide_page(id: Id, request: ScrollRequest) -> Task<Message> {
+    iced::advanced::widget::operate(scroll_request(id, request))
+        .discard()
+        .chain(Task::done(Message::ScrollKick))
 }
 
 fn toggle_purity_mask(mut mask: PurityMask, purity: Purity) -> PurityMask {
@@ -940,6 +971,18 @@ fn thumbnail_error_message(error: &ImagePipelineError) -> String {
     }
 }
 
+/// PageUp/PageDown/Home/End as a page scroll request.
+fn page_scroll_key(key: iced::keyboard::key::Named) -> Option<ScrollRequest> {
+    use iced::keyboard::key::Named;
+    match key {
+        Named::PageDown => Some(ScrollRequest::Pages(1.0)),
+        Named::PageUp => Some(ScrollRequest::Pages(-1.0)),
+        Named::Home => Some(ScrollRequest::Top),
+        Named::End => Some(ScrollRequest::Bottom),
+        _ => None,
+    }
+}
+
 fn app_keyboard_event(
     event: iced::Event,
     status: iced::event::Status,
@@ -950,6 +993,17 @@ fn app_keyboard_event(
             Some(Message::WindowRescaled(window))
         }
         iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowActivated(true)),
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => Some(Message::HudFocusRecheck),
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(named),
+            modifiers,
+            ..
+        }) if status != iced::event::Status::Captured
+            && modifiers.is_empty()
+            && let Some(request) = page_scroll_key(named) =>
+        {
+            Some(Message::PageScrollKey(request))
+        }
         iced::Event::Window(iced::window::Event::Unfocused) => {
             Some(Message::WindowActivated(false))
         }
@@ -1007,24 +1061,24 @@ fn app_keyboard_event(
 
             if !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
                 if matches!(&key, iced::keyboard::Key::Character(ch) if ch == "?") {
-                    return Some(Message::OpenShortcutHelp);
+                    return Some(Message::BareShortcut(BareShortcut::Help));
                 }
                 if matches!(&key, iced::keyboard::Key::Character(ch) if ch.eq_ignore_ascii_case("i"))
                 {
                     return Some(Message::InspectorShortcut);
                 }
                 if key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Space) {
-                    return Some(Message::GalleryOpenQuickLook);
+                    return Some(Message::BareShortcut(BareShortcut::QuickLook));
                 }
                 if matches!(&key, iced::keyboard::Key::Character(ch) if ch == "[") {
-                    return Some(Message::DetailStepPrev);
+                    return Some(Message::BareShortcut(BareShortcut::StepPrev));
                 }
                 if matches!(&key, iced::keyboard::Key::Character(ch) if ch == "]") {
-                    return Some(Message::DetailStepNext);
+                    return Some(Message::BareShortcut(BareShortcut::StepNext));
                 }
                 if matches!(&key, iced::keyboard::Key::Character(ch) if ch.eq_ignore_ascii_case("z"))
                 {
-                    return Some(Message::DetailToggleActualPixels);
+                    return Some(Message::BareShortcut(BareShortcut::ActualPixels));
                 }
                 return GridKey::from_iced_key(&key).map(Message::RuntimeGalleryKey);
             }
@@ -1093,12 +1147,46 @@ enum DetailDownloadState {
     },
 }
 
+impl DetailDownloadState {
+    fn view(&self) -> DetailDownloadView<'_> {
+        match self {
+            Self::Idle => DetailDownloadView::Idle,
+            Self::PickingLocation { .. } => DetailDownloadView::PickingLocation,
+            Self::Downloading {
+                target,
+                bytes_written,
+                total_bytes,
+                ..
+            } => DetailDownloadView::Downloading {
+                target,
+                bytes_written: *bytes_written,
+                total_bytes: *total_bytes,
+            },
+            Self::Saved {
+                path,
+                bytes_written,
+                collision_renamed,
+            } => DetailDownloadView::Saved {
+                path,
+                bytes_written: *bytes_written,
+                collision_renamed: *collision_renamed,
+            },
+            Self::Failed { message, part_path } => DetailDownloadView::Failed {
+                message,
+                part_path: part_path.as_deref(),
+            },
+        }
+    }
+}
+
 /// A "Save original" that kept running after its Detail view closed.
 struct BackgroundSave {
     op_id: u64,
     scope: SessionScope,
     id: WallpaperId,
     target: PathBuf,
+    bytes_written: u64,
+    total_bytes: Option<u64>,
     cancel: CancelToken,
     /// Keeps the download task alive; dropping it aborts the task.
     _handle: Handle,
@@ -1192,13 +1280,30 @@ fn select_fallback_preview_url(thumbs: &Thumbs) -> &str {
     }
 }
 
-async fn pick_download_destination(default_name: String) -> Option<PathBuf> {
-    rfd::AsyncFileDialog::new()
-        .set_title("Save original wallpaper")
-        .set_file_name(default_name)
-        .save_file()
-        .await
-        .map(|handle| handle.path().to_path_buf())
+/// Opens the native Save dialog owned by the app window, so it stays modal to Wallora and
+/// cannot slip behind it. Falls back to an unowned dialog before the window id is known.
+fn pick_download_destination(
+    default_name: String,
+    window: Option<iced::window::Id>,
+) -> Task<Option<PathBuf>> {
+    let to_path = |handle: Option<rfd::FileHandle>| handle.map(|h| h.path().to_path_buf());
+    match window {
+        Some(id) => iced::window::run(id, move |parent| {
+            rfd::AsyncFileDialog::new()
+                .set_title("Save original wallpaper")
+                .set_file_name(default_name)
+                .set_parent(parent)
+                .save_file()
+        })
+        .then(move |dialog| Task::perform(dialog, to_path)),
+        None => Task::perform(
+            rfd::AsyncFileDialog::new()
+                .set_title("Save original wallpaper")
+                .set_file_name(default_name)
+                .save_file(),
+            to_path,
+        ),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1235,6 +1340,7 @@ struct HeaderFocusIds {
     tile_fit_toggle: Id,
     wallhaven_hub_button: Id,
     hud_dismiss: Id,
+    toast_dismiss: Id,
 }
 
 impl HeaderFocusIds {
@@ -1255,6 +1361,7 @@ impl HeaderFocusIds {
             tile_fit_toggle: Id::unique(),
             wallhaven_hub_button: Id::unique(),
             hud_dismiss: Id::unique(),
+            toast_dismiss: Id::unique(),
         }
     }
 }
@@ -1274,6 +1381,10 @@ fn ellipsize_username(username: &str, max_chars: usize) -> String {
 pub struct WalloraApp {
     route: Route,
     nav_stack: Vec<Route>,
+    /// Bumped on every route change so the page can slide in once; see `widgets::reveal`.
+    route_epoch: u64,
+    /// +1 when the last route change went deeper, -1 when it went back.
+    route_dir: f32,
     paths: AppPaths,
     client: Arc<WallhavenClient>,
     session: SessionManager,
@@ -1284,6 +1395,7 @@ pub struct WalloraApp {
     header_ids: HeaderFocusIds,
     username_input: String,
     api_key_input: SecretString,
+    sign_in_error: Option<String>,
     next_op_id: u64,
     sign_in_in_flight: Option<InFlight>,
     refresh_in_flight: Option<InFlight>,
@@ -1302,6 +1414,8 @@ pub struct WalloraApp {
     home: GalleryState,
     home_toplist_range: TopRange,
     home_site_gaps_expanded: bool,
+    /// Route whose compact-height options drawer is open; any other route shows it closed.
+    compact_options_for: Option<Route>,
     search: GalleryState,
     search_query_input: String,
     search_atleast_input: String,
@@ -1333,11 +1447,22 @@ pub struct WalloraApp {
     ui_prefs: UiPreferences,
     vibrancy_active: bool,
     system_reduced_motion: bool,
+    /// Windows "Transparency effects" switch; off forces frosted surfaces.
+    system_transparency: bool,
+    system_high_contrast: bool,
+    /// `WALLORA_GLASS_OFF` kill switch: frosted surfaces, no lensing.
+    glass_off: bool,
+    settings_active_section: &'static str,
     sidebar_collapsed: bool,
+    sidebar_slide: Option<motion::Transition>,
     window_id: Option<iced::window::Id>,
     window_maximized: bool,
     traffic_lights_hovered: bool,
+    snap_layout: wallora_windows::SnapLayout,
     window_active: bool,
+    /// The window is minimized (winit reports a tiny resize and no focus loss for some
+    /// external minimize paths), so hover motion must not keep requesting frames.
+    window_minimized: bool,
     /// Bumped on every live tile-width change; only the latest schedules a persist.
     tile_width_persist_gen: u64,
     /// Windows DPI scale of the monitor hosting the window (1.0 = 96 DPI).
@@ -1353,6 +1478,7 @@ pub struct WalloraApp {
     shortcut_help_close_id: Id,
     wallhaven_hub_close_id: Id,
     toast: Option<Toast>,
+    notice_hud: Option<NoticeHud>,
     next_toast_id: u64,
     toast_now: Instant,
     detail_actual_pixels: bool,
@@ -1361,7 +1487,9 @@ pub struct WalloraApp {
     inspector_in_flight: Option<(WallpaperId, InFlight)>,
     /// Last Inspector metadata failure, scoped to the wallpaper it was for.
     inspector_error: Option<(WallpaperId, String)>,
-    /// Saves that continue after their Detail view closed; finished with a toast.
+    /// At most one terminal result per wallpaper, cleared with session metadata.
+    inspector_save_results: Vec<(WallpaperId, DetailDownloadState)>,
+    /// Saves that continue after their Detail view closed.
     background_saves: Vec<BackgroundSave>,
 }
 
@@ -1540,6 +1668,8 @@ impl WalloraApp {
         let search_ratios_input = format_ratios(&defaults.aspect_ratios);
         let ui_prefs = session.local_preferences().ui.sanitized();
         let system_reduced_motion = wallora_windows::system_prefers_reduced_motion();
+        let system_transparency = wallora_windows::system_transparency_enabled();
+        let system_high_contrast = wallora_windows::system_high_contrast();
         let now = Instant::now();
         let hover_anim = Animation::new(false)
             .duration(Duration::from_millis(190))
@@ -1548,6 +1678,8 @@ impl WalloraApp {
         let mut app = Self {
             route: Route::Home,
             nav_stack: Vec::new(),
+            route_epoch: 0,
+            route_dir: 1.0,
             paths,
             client,
             session,
@@ -1558,6 +1690,7 @@ impl WalloraApp {
             header_ids: HeaderFocusIds::new(),
             username_input: String::new(),
             api_key_input: SecretString::new(""),
+            sign_in_error: None,
             next_op_id: 1,
             sign_in_in_flight: None,
             refresh_in_flight: None,
@@ -1576,6 +1709,7 @@ impl WalloraApp {
             home,
             home_toplist_range: defaults.toplist_range,
             home_site_gaps_expanded: false,
+            compact_options_for: None,
             search,
             search_query_input: String::new(),
             search_atleast_input: String::new(),
@@ -1607,11 +1741,18 @@ impl WalloraApp {
             ui_prefs,
             vibrancy_active: false,
             system_reduced_motion,
+            system_transparency,
+            system_high_contrast,
+            glass_off: glass_shader::glass_disabled_by_env(),
+            settings_active_section: "settings-backdrop-acrylic",
             sidebar_collapsed: false,
+            sidebar_slide: None,
             window_id: None,
             window_maximized: false,
             traffic_lights_hovered: false,
+            snap_layout: wallora_windows::SnapLayout::default(),
             window_active: true,
+            window_minimized: false,
             tile_width_persist_gen: 0,
             os_scale_factor: 1.0,
             tile_width_unsaved: false,
@@ -1624,6 +1765,7 @@ impl WalloraApp {
             shortcut_help_close_id: Id::unique(),
             wallhaven_hub_close_id: Id::unique(),
             toast: None,
+            notice_hud: None,
             next_toast_id: 0,
             toast_now: now,
             detail_actual_pixels: false,
@@ -1631,6 +1773,7 @@ impl WalloraApp {
             inspector_cache: HashMap::new(),
             inspector_in_flight: None,
             inspector_error: None,
+            inspector_save_results: Vec::new(),
             background_saves: Vec::new(),
         };
 
@@ -1658,7 +1801,7 @@ impl WalloraApp {
         size: Size,
     ) -> (Self, Task<Message>) {
         let (mut app, task) = Self::boot_interactive(paths, cache_host);
-        app.apply_layout_metrics(size / app.scale_factor());
+        app.apply_layout_metrics(size);
         (app, task)
     }
 
@@ -1670,12 +1813,22 @@ impl WalloraApp {
     }
 
     pub fn theme(&self) -> Theme {
-        wallora_theme()
+        if self.system_high_contrast {
+            wallora_high_contrast_theme()
+        } else {
+            wallora_theme()
+        }
     }
 
-    pub fn style(&self, _theme: &Theme) -> iced::theme::Style {
+    pub fn style(&self, theme: &Theme) -> iced::theme::Style {
+        if crate::theme::is_high_contrast(theme) {
+            return iced::theme::Style {
+                background_color: crate::theme::hc::FACE,
+                text_color: crate::theme::hc::TEXT,
+            };
+        }
         iced::theme::Style {
-            background_color: self.surface_appearance().app_background_color(),
+            background_color: self.glass_appearance().app_background_color(),
             text_color: palette::TEXT_PRIMARY,
         }
     }
@@ -1685,15 +1838,57 @@ impl WalloraApp {
     }
 
     fn effective_reduce_motion(&self) -> bool {
-        self.ui_prefs
-            .reduce_motion
-            .unwrap_or(self.system_reduced_motion)
+        self.system_high_contrast
+            || self
+                .ui_prefs
+                .reduce_motion
+                .unwrap_or(self.system_reduced_motion)
     }
 
-    fn surface_appearance(&self) -> SurfaceAppearance {
-        SurfaceAppearance {
-            translucent: self.vibrancy_active && self.ui_prefs.backdrop_mode != BackdropMode::Solid,
+    /// Resolves how every surface renders from preferences, OS accessibility switches and
+    /// whether the window surface is truly translucent.
+    fn glass_appearance(&self) -> GlassAppearance {
+        self.glass_appearance_for_surface(glass_shader::surface_alpha_opaque())
+    }
+
+    fn glass_appearance_for_surface(&self, surface_opaque: bool) -> GlassAppearance {
+        GlassAppearance::resolve(GlassInputs {
+            backdrop_mode: self.ui_prefs.backdrop_mode,
+            vibrancy_applied: self.vibrancy_active,
+            surface_opaque,
+            system_transparency: self.system_transparency,
+            system_high_contrast: self.system_high_contrast,
+            reduce_motion: self.effective_reduce_motion(),
+            force_frosted: self.glass_off,
+        })
+    }
+
+    fn glass_ctx(&self) -> GlassCtx {
+        GlassCtx::new(self.glass_appearance())
+            .with_backdrop_blur(crate::widgets::backdrop_blur::available())
+    }
+
+    /// Backdrop mode DWM should apply: a system with transparency effects off gets none.
+    fn dwm_backdrop_mode(&self) -> BackdropMode {
+        if self.system_transparency && !self.system_high_contrast {
+            self.ui_prefs.backdrop_mode
+        } else {
+            BackdropMode::Solid
         }
+    }
+
+    /// Re-reads the OS switches that change how glass renders (transparency effects, high
+    /// contrast, animation effects). Returns whether the DWM backdrop that should be applied
+    /// changed, so the caller can re-apply it.
+    fn refresh_system_appearance(&mut self) -> bool {
+        let before = self.dwm_backdrop_mode();
+        self.system_transparency = wallora_windows::system_transparency_enabled();
+        self.system_high_contrast = wallora_windows::system_high_contrast();
+        self.system_reduced_motion = wallora_windows::system_prefers_reduced_motion();
+        if self.effective_reduce_motion() {
+            self.sidebar_slide = None;
+        }
+        self.dwm_backdrop_mode() != before
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -1711,50 +1906,199 @@ impl WalloraApp {
 
     /// Frame ticks run only while something is animating, so an idle window stays idle.
     fn subscription_wants_frames(&self) -> bool {
-        let hover_animating =
-            !self.effective_reduce_motion() && self.hover_anim.is_animating(self.hover_anim_now);
-        let toast_fading = self
-            .toast
-            .as_ref()
-            .is_some_and(|t| t.fade_started.is_some());
-        hover_animating || toast_fading
+        let hover_animating = self.hovered_tile.is_some()
+            && self.window_active
+            && !self.window_minimized
+            && !self.effective_reduce_motion()
+            && self.hover_anim.is_animating(self.hover_anim_now);
+        let now = self.toast_now;
+        let hud_animating = self.window_active
+            && self.hud_mounted()
+            && (self
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.life.wants_frames(now))
+                || self
+                    .notice_hud
+                    .as_ref()
+                    .is_some_and(|n| n.life.wants_frames(now)));
+        let sidebar_animating = !self.effective_reduce_motion()
+            && self
+                .sidebar_slide
+                .is_some_and(|slide| slide.is_active(self.hover_anim_now));
+        hover_animating || hud_animating || sidebar_animating
     }
 
-    /// Shows a transient HUD toast and schedules its expiry. Each toast gets a unique id so a
-    /// stale timer never dismisses a newer toast.
+    fn sidebar_progress(&self) -> f32 {
+        let settled = if self.layout.sidebar_visible {
+            1.0
+        } else {
+            0.0
+        };
+        if self.effective_reduce_motion() {
+            settled
+        } else {
+            self.sidebar_slide
+                .map_or(settled, |slide| slide.value(self.hover_anim_now))
+        }
+    }
+
+    /// Shows a transient HUD toast and schedules its expiry. Each toast gets a unique id and
+    /// every timer carries an epoch, so a stale timer never touches a newer toast.
     fn show_toast(&mut self, level: HudLevel, message: impl Into<String>) -> Task<Message> {
-        self.next_toast_id = self.next_toast_id.wrapping_add(1);
-        let id = self.next_toast_id;
+        let now = Instant::now();
+        self.toast_now = now;
+        let life = self.new_hud_life(hud_visible_for(level), now);
+        let ticket = life.ticket(HudSource::Toast, HudPhase::Expire);
+        let delay = life.initial_delay();
         self.toast = Some(Toast {
-            id,
+            life,
             level,
             message: message.into(),
-            fade_started: None,
         });
-        let visible_for = match level {
-            HudLevel::Info => TOAST_INFO_DURATION,
-            HudLevel::Warning | HudLevel::Error => TOAST_ALERT_DURATION,
-        };
-        // The timer is created lazily inside the future so it binds to the runtime that polls it.
-        Task::perform(
-            async move { tokio::time::sleep(visible_for).await },
-            move |()| Message::ToastExpired(id),
+        schedule_hud(ticket, delay)
+    }
+
+    fn new_hud_life(&mut self, visible_for: Duration, now: Instant) -> HudLife {
+        self.next_toast_id = self.next_toast_id.wrapping_add(1);
+        HudLife::new(
+            self.next_toast_id,
+            visible_for,
+            now,
+            self.effective_reduce_motion(),
         )
     }
 
-    /// Opacity of the current toast: 1.0 while shown, ramping to 0.0 over the fade.
-    fn toast_alpha(&self) -> f32 {
-        match self.toast.as_ref().and_then(|t| t.fade_started) {
-            None => 1.0,
-            Some(start) => {
-                let t = self
-                    .toast_now
-                    .saturating_duration_since(start)
-                    .as_secs_f32()
-                    / TOAST_FADE_DURATION.as_secs_f32();
-                (1.0 - t).clamp(0.0, 1.0)
+    /// Gives the session's current notice the same lifetime as a toast. The notice text is
+    /// cleared from the session when it expires so it cannot reappear on the next redraw.
+    fn sync_notice_hud(&mut self) -> Task<Message> {
+        let Some(notice) = self.session.notice() else {
+            self.notice_hud = None;
+            return Task::none();
+        };
+        let revision = self.session.notice_revision();
+        if self
+            .notice_hud
+            .as_ref()
+            .is_some_and(|hud| hud.revision == revision)
+        {
+            return Task::none();
+        }
+        let now = Instant::now();
+        self.toast_now = now;
+        let life = self.new_hud_life(hud_visible_for(hud_level_for(notice.level)), now);
+        let ticket = life.ticket(HudSource::Notice, HudPhase::Expire);
+        let delay = life.initial_delay();
+        self.notice_hud = Some(NoticeHud { revision, life });
+        schedule_hud(ticket, delay)
+    }
+
+    fn hud_life_mut(&mut self, source: HudSource) -> Option<&mut HudLife> {
+        match source {
+            HudSource::Toast => self.toast.as_mut().map(|t| &mut t.life),
+            HudSource::Notice => self.notice_hud.as_mut().map(|n| &mut n.life),
+        }
+    }
+
+    fn remove_hud(&mut self, source: HudSource) {
+        match source {
+            HudSource::Toast => self.toast = None,
+            HudSource::Notice => {
+                self.notice_hud = None;
+                self.session.set_notice(None);
             }
         }
+    }
+
+    fn handle_hud_timer(&mut self, ticket: HudTicket) -> Task<Message> {
+        if ticket.source == HudSource::Notice
+            && self
+                .notice_hud
+                .as_ref()
+                .is_none_or(|hud| hud.revision != self.session.notice_revision())
+        {
+            return Task::none();
+        }
+        let now = Instant::now();
+        self.toast_now = now;
+        let Some(life) = self.hud_life_mut(ticket.source) else {
+            return Task::none();
+        };
+        if life.id != ticket.id {
+            return Task::none();
+        }
+        match ticket.phase {
+            HudPhase::Expire => match life.expire(ticket.epoch, now) {
+                Expiry::Ignore => Task::none(),
+                Expiry::Remove => {
+                    self.remove_hud(ticket.source);
+                    Task::none()
+                }
+                Expiry::Fade(delay) => {
+                    let next = life.ticket(ticket.source, HudPhase::Remove);
+                    schedule_hud(next, delay)
+                }
+            },
+            HudPhase::Remove => {
+                if life.should_remove(ticket.epoch) {
+                    self.remove_hud(ticket.source);
+                }
+                Task::none()
+            }
+        }
+    }
+
+    /// Applies a pointer or keyboard hold change and re-arms the expiry timer on release.
+    fn hud_hold_changed(
+        &mut self,
+        source: HudSource,
+        id: u64,
+        change: impl FnOnce(&mut HudLife, Instant) -> Option<Duration>,
+    ) -> Task<Message> {
+        let now = Instant::now();
+        self.toast_now = now;
+        let Some(life) = self.hud_life_mut(source).filter(|life| life.id == id) else {
+            return Task::none();
+        };
+        match change(life, now) {
+            Some(delay) => {
+                let ticket = life.ticket(source, HudPhase::Expire);
+                schedule_hud(ticket, delay)
+            }
+            None => Task::none(),
+        }
+    }
+
+    /// Asks the widget tree which HUD dismiss control (if any) holds keyboard focus.
+    fn hud_focus_probe(&self) -> Task<Message> {
+        if !self.hud_mounted() {
+            return Task::none();
+        }
+        let mut probes = Vec::new();
+        if let Some(notice) = &self.notice_hud {
+            let id = notice.life.id;
+            probes.push(
+                operation::is_focused(self.header_ids.hud_dismiss.clone())
+                    .map(move |focused| Message::HudFocus(HudSource::Notice, id, focused)),
+            );
+        }
+        if let Some(toast) = &self.toast {
+            let id = toast.life.id;
+            probes.push(
+                operation::is_focused(self.header_ids.toast_dismiss.clone())
+                    .map(move |focused| Message::HudFocus(HudSource::Toast, id, focused)),
+            );
+        }
+        Task::batch(probes)
+    }
+
+    fn hud_holds_focus(&self) -> bool {
+        // Cheap guard so pointer presses only probe while a HUD could have focus.
+        self.toast.is_some() || self.notice_hud.is_some()
+    }
+
+    fn hud_mounted(&self) -> bool {
+        self.active_overlay.is_none() && !self.window_minimized
     }
 
     fn gallery(&self, kind: GalleryKind) -> &GalleryState {
@@ -2306,9 +2650,10 @@ impl WalloraApp {
                 op_id,
                 scope,
                 target,
+                bytes_written,
+                total_bytes,
                 cancel,
                 handle,
-                ..
             } = std::mem::replace(&mut detail.download, DetailDownloadState::Idle)
             {
                 self.background_saves.push(BackgroundSave {
@@ -2316,6 +2661,8 @@ impl WalloraApp {
                     scope,
                     id: detail.wallpaper_id.clone(),
                     target,
+                    bytes_written,
+                    total_bytes,
                     cancel,
                     _handle: handle,
                 });
@@ -2471,16 +2818,45 @@ impl WalloraApp {
 
         self.gallery_metrics_mut(kind).scroll_y = offset;
         if self.active_gallery_kind() == Some(kind) {
-            operation::scroll_to(
+            // Keeping a selected tile in view eases instead of jumping.
+            glide_page(
                 self.gallery_scrollable_id(kind).clone(),
-                AbsoluteOffset {
-                    x: None,
-                    y: Some(offset),
-                },
+                ScrollRequest::To(offset),
             )
         } else {
             Task::none()
         }
+    }
+
+    /// The custom caption gets its own drag row only when the header is narrow and there is
+    /// vertical room; short windows keep the caption inline so the gallery keeps its height.
+    fn separate_caption_row_for(&self, layout: &LayoutMetrics) -> bool {
+        layout.show_settings_in_menu() && !layout.compact_height
+    }
+
+    fn compact_options_open(&self) -> bool {
+        self.compact_options_for.as_ref() == Some(&self.route)
+    }
+
+    /// Height of the page region a folded drawer shares with the gallery. Unlike
+    /// `LayoutMetrics::gallery_avail_height`, the shell header counts even when the sidebar is
+    /// docked: the measured viewport at 1100x370 is 104 px below the window, not 52.
+    fn compact_drawer_region_height(&self) -> f32 {
+        (self.layout.window_height
+            - self.layout.header_height
+            - self.layout.gallery_toolbar_height
+            - self.layout.vertical_gutter * 2.0)
+            .max(0.0)
+    }
+
+    /// Tallest the folded options drawer may grow in the current window; `chrome` is what the
+    /// route adds around it (the gap above the grid, plus any extra rows it shows when open).
+    fn compact_options_drawer_max(&self, chrome: f32) -> f32 {
+        views::compact_drawer_max(
+            self.compact_drawer_region_height(),
+            views::COMPACT_OPTIONS_DRAWER_MAX,
+            chrome,
+        )
     }
 
     fn apply_layout_metrics(&mut self, size: Size) {
@@ -2490,16 +2866,13 @@ impl WalloraApp {
             self.sidebar_collapsed,
             self.ui_prefs.inspector_open,
         );
-        if self.ui_prefs.macos_traffic_lights && layout.show_settings_in_menu() {
+        if self.separate_caption_row_for(&layout) {
             layout.header_height += CAPTION_TARGET_SIZE + 12.0;
         }
-        self.layout = layout;
-        if !layout.show_settings_in_menu()
-            && self.active_overlay == Some(ActiveOverlay::CompactMenu)
-        {
-            self.active_overlay = None;
-            self.overlay_trigger_focus_id = None;
+        if layout.breakpoint != ShellBreakpoint::Expanded {
+            self.sidebar_slide = None;
         }
+        self.layout = layout;
         let full_w = layout.gallery_avail_width(false, 0.0, true);
         let collections_w = layout.gallery_avail_width(true, COLLECTIONS_SIDEBAR_WIDTH, true);
         let h = layout.gallery_avail_height();
@@ -2545,16 +2918,10 @@ impl WalloraApp {
     }
 
     fn overlay_return_focus(&self, trigger: Id) -> Id {
-        if !self.layout.sidebar_visible
-            && (trigger == self.header_ids.spotlight_button
-                || trigger == self.header_ids.shortcut_help_button
-                || trigger == self.header_ids.wallhaven_hub_button)
+        if trigger == self.header_ids.shortcut_help_button
+            || (!self.layout.sidebar_visible && trigger == self.header_ids.wallhaven_hub_button)
         {
-            self.header_ids.search.clone()
-        } else if !self.layout.show_settings_in_menu()
-            && trigger == self.header_ids.compact_menu_button
-        {
-            self.header_ids.settings.clone()
+            self.header_ids.compact_menu_button.clone()
         } else {
             trigger
         }
@@ -2571,6 +2938,16 @@ impl WalloraApp {
             op.handle.abort();
         }
         self.api_key_input = SecretString::new("");
+        self.sign_in_error = None;
+    }
+
+    fn report_sign_in_error(&mut self, error: SignInError) {
+        if self.route == Route::Account {
+            self.sign_in_error = Some(error.to_string());
+        } else {
+            self.session
+                .set_notice(Some(SessionNotice::error(error.to_string())));
+        }
     }
 
     fn retire_changed_scope(&mut self, previous: &SessionScope) -> Option<Task<Message>> {
@@ -2623,9 +3000,11 @@ impl WalloraApp {
 
         self.hovered_tile = None;
         self.toast = None;
+        self.notice_hud = None;
         self.cancel_background_saves();
         self.inspector_cache.clear();
         self.inspector_error = None;
+        self.inspector_save_results.clear();
         if let Some((_, op)) = self.inspector_in_flight.take() {
             op.handle.abort();
         }
@@ -2717,6 +3096,40 @@ impl WalloraApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let route_before = self.route.clone();
+        let back_target = self.nav_stack.last().cloned();
+        let task = self.update_inner(message);
+        if !self.hud_mounted() {
+            self.snap_layout.clear();
+        }
+        if self.route != route_before {
+            self.route_epoch = self.route_epoch.wrapping_add(1);
+            self.route_dir = route_direction(back_target.as_ref(), &self.route);
+        }
+        let notice_task = self.sync_notice_hud();
+        let mounted = self.hud_mounted();
+        let reduce_motion = self.effective_reduce_motion();
+        let mut hud_tasks = Vec::new();
+        for source in [HudSource::Toast, HudSource::Notice] {
+            let Some(life) = self.hud_life_mut(source) else {
+                continue;
+            };
+            life.set_reduce_motion(reduce_motion);
+            if reduce_motion && life.is_fading() {
+                // Reduce Motion interrupts a fade: the message is gone, no redraw queued.
+                self.remove_hud(source);
+            } else if let Some(delay) = life.set_mounted(mounted, Instant::now()) {
+                hud_tasks.push(schedule_hud(life.ticket(source, HudPhase::Expire), delay));
+            }
+        }
+        if notice_task.units() == 0 && hud_tasks.is_empty() {
+            task
+        } else {
+            Task::batch([task, notice_task].into_iter().chain(hud_tasks))
+        }
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Navigate(route) => {
                 self.clear_overlay_and_draft();
@@ -2731,24 +3144,48 @@ impl WalloraApp {
                         | Route::Collections
                         | Route::Tag(_)
                         | Route::Uploader(_) => self.ensure_route_loaded(route),
-                        Route::Settings => self.request_cache_stats(),
+                        Route::Settings => {
+                            self.settings_active_section = "settings-backdrop-acrylic";
+                            self.request_cache_stats()
+                        }
                         Route::Detail(_) | Route::Account => Task::none(),
                     };
                 }
                 Task::none()
             }
+            Message::SettingsScrolled => {
+                iced::advanced::widget::operate(views::settings::visible_section())
+                    .map(Message::SettingsSectionVisible)
+            }
+            Message::SettingsSectionVisible(target) => {
+                if self.route == Route::Settings {
+                    self.settings_active_section = target;
+                }
+                Task::none()
+            }
+            Message::SettingsJump(target) => {
+                let navigation = self.update_inner(Message::Navigate(Route::Settings));
+                self.settings_active_section = target;
+                let show = operation::focus(Id::new(target)).chain(
+                    iced::advanced::widget::operate(crate::widgets::focus::reveal_focused()),
+                );
+                Task::batch([navigation, show])
+            }
             Message::UsernameChanged(value) => {
                 self.username_input = value;
+                self.sign_in_error = None;
                 Task::none()
             }
             Message::ApiKeyChanged(value) => {
                 self.api_key_input = SecretString::new(value);
+                self.sign_in_error = None;
                 Task::none()
             }
             Message::SubmitSignIn => {
                 if self.sign_in_in_flight.is_some() {
                     return Task::none();
                 }
+                self.sign_in_error = None;
                 if !self.session.can_sign_in() {
                     self.session.set_notice(Some(SessionNotice::error(
                         SignInError::StorageUnavailable.to_string(),
@@ -2802,16 +3239,10 @@ impl WalloraApp {
                                     .unwrap_or_else(Task::none);
                             }
                             Ok(SignInCommitOutcome::DiscardedStale) => {}
-                            Err(err) => {
-                                self.session
-                                    .set_notice(Some(SessionNotice::error(err.to_string())));
-                            }
+                            Err(err) => self.report_sign_in_error(err),
                         }
                     }
-                    Err(err) => {
-                        self.session
-                            .set_notice(Some(SessionNotice::error(err.to_string())));
-                    }
+                    Err(err) => self.report_sign_in_error(err),
                 }
                 Task::none()
             }
@@ -2970,6 +3401,14 @@ impl WalloraApp {
                 self.home_site_gaps_expanded = !self.home_site_gaps_expanded;
                 Task::none()
             }
+            Message::ToggleCompactOptions => {
+                self.compact_options_for = if self.compact_options_open() {
+                    None
+                } else {
+                    Some(self.route.clone())
+                };
+                Task::none()
+            }
             Message::SearchQueryChanged(query) => {
                 self.search_query_input = query;
                 Task::none()
@@ -2981,6 +3420,7 @@ impl WalloraApp {
                     self.submit_search()
                 }
             }
+            Message::SearchClearFilters => self.clear_search_filters(),
             Message::SearchClear => {
                 if self.active_overlay == Some(ActiveOverlay::SearchFilters)
                     && let Some(draft) = &mut self.search_filters_draft
@@ -3064,6 +3504,22 @@ impl WalloraApp {
                 } else {
                     let mut filters = self.search.controller.filters().clone();
                     filters.sorting = Some(sorting);
+                    if sorting == Sorting::Relevance
+                        && !self.search.controller.terms().supports_relevance()
+                    {
+                        if self.search_query_input == self.search.controller.terms().render()
+                            || self.search_query_input.trim().is_empty()
+                        {
+                            return Task::batch([
+                                self.show_toast(
+                                    HudLevel::Info,
+                                    "Enter a query to sort by relevance",
+                                ),
+                                operation::focus(self.search_input_ids.query.clone()),
+                            ]);
+                        }
+                        return self.submit_search_with_filters(&filters);
+                    }
                     if sorting == Sorting::Toplist && filters.top_range.is_none() {
                         filters.top_range = Some(self.session.browse_defaults().toplist_range);
                     }
@@ -3106,9 +3562,15 @@ impl WalloraApp {
                 if self.active_overlay == Some(ActiveOverlay::SearchFilters)
                     && let Some(draft) = &mut self.search_filters_draft
                 {
+                    if !value.trim().is_empty() {
+                        draft.resolutions_input.clear();
+                    }
                     draft.atleast_input = value;
                     draft.error = None;
                 } else {
+                    if !value.trim().is_empty() {
+                        self.search_resolutions_input.clear();
+                    }
                     self.search_atleast_input = value;
                     self.search_filter_error = None;
                 }
@@ -3118,9 +3580,15 @@ impl WalloraApp {
                 if self.active_overlay == Some(ActiveOverlay::SearchFilters)
                     && let Some(draft) = &mut self.search_filters_draft
                 {
+                    if !value.trim().is_empty() {
+                        draft.atleast_input.clear();
+                    }
                     draft.resolutions_input = value;
                     draft.error = None;
                 } else {
+                    if !value.trim().is_empty() {
+                        self.search_atleast_input.clear();
+                    }
                     self.search_resolutions_input = value;
                     self.search_filter_error = None;
                 }
@@ -3279,6 +3747,24 @@ impl WalloraApp {
                     return self.open_detail(wallpaper.id.clone(), Some(wallpaper), kind);
                 }
                 Task::none()
+            }
+            Message::BareShortcut(key) => {
+                if let Some(overlay) = self.active_overlay {
+                    // A modal sheet owns the keyboard: bare keys never reach the page beneath
+                    // it, and a stray `?` must not wipe an unapplied filter draft. `?` only
+                    // closes Shortcut Help itself.
+                    if key == BareShortcut::Help && overlay == ActiveOverlay::ShortcutHelp {
+                        return self.dismiss_active_overlay();
+                    }
+                    return Task::none();
+                }
+                self.update(match key {
+                    BareShortcut::QuickLook => Message::GalleryOpenQuickLook,
+                    BareShortcut::StepPrev => Message::DetailStepPrev,
+                    BareShortcut::StepNext => Message::DetailStepNext,
+                    BareShortcut::ActualPixels => Message::DetailToggleActualPixels,
+                    BareShortcut::Help => Message::OpenShortcutHelp,
+                })
             }
             Message::GalleryOpenQuickLook => {
                 if matches!(self.route, Route::Detail(_)) {
@@ -3488,6 +3974,7 @@ impl WalloraApp {
                 Task::none()
             }
             Message::WindowResized(size) => {
+                self.window_minimized = size_is_minimized(size);
                 let reflow =
                     if size == Size::new(self.layout.window_width, self.layout.window_height) {
                         Task::none()
@@ -3506,12 +3993,16 @@ impl WalloraApp {
                 }
                 Task::none()
             }
-            Message::FocusNext => operation::focus_next().chain(iced::advanced::widget::operate(
-                crate::widgets::focus::reveal_focused(),
-            )),
-            Message::FocusPrevious => operation::focus_previous().chain(
-                iced::advanced::widget::operate(crate::widgets::focus::reveal_focused()),
-            ),
+            Message::FocusNext => operation::focus_next()
+                .chain(iced::advanced::widget::operate(
+                    crate::widgets::focus::reveal_focused(),
+                ))
+                .chain(self.hud_focus_probe()),
+            Message::FocusPrevious => operation::focus_previous()
+                .chain(iced::advanced::widget::operate(
+                    crate::widgets::focus::reveal_focused(),
+                ))
+                .chain(self.hud_focus_probe()),
             Message::FocusSearchShortcut => {
                 if self.detail.as_ref().is_some_and(|detail| {
                     matches!(
@@ -3549,20 +4040,20 @@ impl WalloraApp {
                 }
             }
             Message::ToggleCompactMenu => {
-                if !self.layout.show_settings_in_menu() {
-                    if self.active_overlay == Some(ActiveOverlay::CompactMenu) {
-                        self.dismiss_active_overlay()
-                    } else {
-                        Task::none()
-                    }
-                } else if self.active_overlay == Some(ActiveOverlay::CompactMenu) {
+                if self.active_overlay == Some(ActiveOverlay::CompactMenu) {
                     self.dismiss_active_overlay()
                 } else {
                     self.clear_overlay_and_draft();
                     self.active_overlay = Some(ActiveOverlay::CompactMenu);
                     self.overlay_trigger_focus_id =
                         Some(self.header_ids.compact_menu_button.clone());
-                    operation::focus(self.header_ids.compact_menu_settings.clone())
+                    let focus =
+                        if !self.layout.sidebar_visible && self.layout.show_settings_in_menu() {
+                            &self.header_ids.compact_menu_settings
+                        } else {
+                            &self.header_ids.compact_menu_close
+                        };
+                    operation::focus(focus.clone())
                 }
             }
             Message::DismissOverlay => self.dismiss_active_overlay(),
@@ -3815,7 +4306,12 @@ impl WalloraApp {
             }
             Message::DetailCopyLink { target, url } => {
                 let notice = format!("Copied {} to clipboard.", target.label());
-                if let Some(detail) = &mut self.detail {
+                // Inline feedback belongs to the visible Detail route; a headless Detail state
+                // (an Inspector save) is invisible, so the toast carries the confirmation.
+                let inline = matches!(self.route, Route::Detail(_))
+                    .then_some(self.detail.as_mut())
+                    .flatten();
+                if let Some(detail) = inline {
                     detail.copy_feedback = Some(notice.clone());
                     iced::clipboard::write(url)
                 } else {
@@ -3859,8 +4355,10 @@ impl WalloraApp {
                 bytes_written,
                 total_bytes,
             } => {
-                if scope == self.session.scope()
-                    && let Some(detail) = &mut self.detail
+                if scope != self.session.scope() {
+                    return Task::none();
+                }
+                if let Some(detail) = &mut self.detail
                     && detail.wallpaper_id == id
                     && let DetailDownloadState::Downloading {
                         op_id: active_op,
@@ -3874,6 +4372,13 @@ impl WalloraApp {
                 {
                     *current_written = bytes_written;
                     *current_total = total_bytes;
+                } else if let Some(save) = self
+                    .background_saves
+                    .iter_mut()
+                    .find(|save| save.op_id == op_id && save.scope == scope && save.id == id)
+                {
+                    save.bytes_written = bytes_written;
+                    save.total_bytes = total_bytes;
                 }
                 Task::none()
             }
@@ -3892,27 +4397,7 @@ impl WalloraApp {
                     .position(|s| s.op_id == op_id && s.scope == scope && s.id == id)
                 {
                     let save = self.background_saves.remove(pos);
-                    return match result {
-                        Ok(outcome) => self.show_toast(
-                            HudLevel::Info,
-                            format!("Saved {}", outcome.path.display()),
-                        ),
-                        Err(DownloadError::Cancelled { .. }) => Task::none(),
-                        Err(err) => {
-                            let detail = match err.part_path() {
-                                Some(part) => format!(
-                                    "{} (partial file kept at {})",
-                                    err.user_message(),
-                                    part.display()
-                                ),
-                                None => err.user_message(),
-                            };
-                            self.show_toast(
-                                HudLevel::Error,
-                                format!("Couldn't save {}: {detail}", save.target.display()),
-                            )
-                        }
-                    };
+                    return self.finish_save(id, Some(save.target), result);
                 }
                 let matches_downloading = self.detail.as_ref().is_some_and(|d| {
                     d.wallpaper_id == id
@@ -3928,46 +4413,14 @@ impl WalloraApp {
                 if !matches_downloading {
                     return Task::none();
                 }
-                let mut pending_toast: Option<(HudLevel, String)> = None;
-                if let Some(detail) = &mut self.detail {
-                    detail.download = match result {
-                        Ok(outcome) => {
-                            pending_toast =
-                                Some((HudLevel::Info, format!("Saved {}", outcome.path.display())));
-                            DetailDownloadState::Saved {
-                                path: outcome.path,
-                                bytes_written: outcome.bytes_written,
-                                collision_renamed: outcome.collision_renamed,
-                            }
-                        }
-                        Err(DownloadError::Cancelled { .. }) => DetailDownloadState::Idle,
-                        Err(err) => {
-                            let msg = err.user_message();
-                            pending_toast = Some((HudLevel::Error, msg.clone()));
-                            DetailDownloadState::Failed {
-                                message: msg,
-                                part_path: err.part_path().map(PathBuf::from),
-                            }
-                        }
-                    };
-                }
-                let expiry = match pending_toast {
-                    Some((level, msg)) => self.show_toast(level, msg),
-                    None => Task::none(),
-                };
-                if matches!(self.route, Route::Detail(_)) {
-                    return Task::batch([
-                        operation::focus(self.detail_save_focus_id.clone()),
-                        expiry,
-                    ]);
-                }
-                expiry
+                self.finish_save(id, None, result)
             }
             Message::DetailCancelDownload => {
                 self.cancel_detail_download();
                 if matches!(self.route, Route::Detail(_)) {
                     operation::focus(self.detail_save_focus_id.clone())
                 } else {
+                    self.clear_detail();
                     Task::none()
                 }
             }
@@ -4394,10 +4847,14 @@ impl WalloraApp {
             }
             Message::WindowOpened(id) => {
                 self.window_id = Some(id);
-                let mode = self.ui_prefs.backdrop_mode;
+                let mode = self.dwm_backdrop_mode();
+                let snap_layout = self.snap_layout.clone();
                 Task::batch([
-                    iced::window::run(id, move |w| wallora_windows::apply_window_vibrancy(w, mode))
-                        .map(Message::WindowVibrancyApplied),
+                    iced::window::run(id, move |w| {
+                        snap_layout.attach(w);
+                        wallora_windows::apply_window_vibrancy(w, mode)
+                    })
+                    .map(Message::WindowVibrancyApplied),
                     iced::window::size(id).map(Message::WindowResized),
                     iced::window::scale_factor(id).map(Message::WindowScaleFactor),
                 ])
@@ -4415,7 +4872,18 @@ impl WalloraApp {
                 Task::none()
             }
             Message::WindowVibrancyApplied(ok) => {
+                // Keep DWM acceptance independent from the renderer’s alpha probe.
+                // The resolved material requires both, even when their events arrive out of order.
                 self.vibrancy_active = ok;
+                let _ = self.refresh_system_appearance();
+                let appearance = self.glass_appearance();
+                tracing::info!(
+                    dwm_applied = ok,
+                    surface_opaque = glass_shader::surface_alpha_opaque(),
+                    vibrancy_active = appearance.dwm_active,
+                    mode = ?appearance.mode,
+                    "window vibrancy resolved"
+                );
                 Task::none()
             }
             Message::WindowCloseRequested => {
@@ -4444,13 +4912,22 @@ impl WalloraApp {
             }
             Message::WindowActivated(active) => {
                 self.window_active = active;
+                if active && self.refresh_system_appearance() {
+                    // Windows flipped "Transparency effects" while the window was inactive.
+                    let mode = self.dwm_backdrop_mode();
+                    if mode == BackdropMode::Solid {
+                        self.vibrancy_active = false;
+                    }
+                    if let Some(id) = self.window_id {
+                        return iced::window::run(id, move |w| {
+                            wallora_windows::apply_window_vibrancy(w, mode)
+                        })
+                        .map(Message::WindowVibrancyApplied);
+                    }
+                }
                 Task::none()
             }
-            Message::ToggleSidebar => {
-                self.sidebar_collapsed = !self.sidebar_collapsed;
-                let size = Size::new(self.layout.window_width, self.layout.window_height);
-                self.handle_window_resized(size)
-            }
+            Message::ToggleSidebar => self.toggle_sidebar_at(Instant::now()),
             Message::InspectorShortcut => {
                 // The bare `I` key is ignored while an overlay owns the keyboard. Overlay buttons
                 // (Spotlight's "Toggle Inspector") send `ToggleInspector` directly.
@@ -4459,7 +4936,10 @@ impl WalloraApp {
                 }
                 self.update(Message::ToggleInspector)
             }
-            Message::ToggleInspector => {
+            Message::SetInspectorVisible(open) if open == self.ui_prefs.inspector_open => {
+                Task::none()
+            }
+            Message::ToggleInspector | Message::SetInspectorVisible(_) => {
                 // Routes without a gallery (Detail, Account, Settings) have no Inspector.
                 if self.active_gallery_kind().is_none() {
                     return Task::none();
@@ -4490,9 +4970,21 @@ impl WalloraApp {
                 ) as u16;
                 self.update_tile_width(next)
             }
-            Message::ToggleTileFitMode => {
+            Message::PageWheel(delta) => self.scroll_active_page_by_wheel(delta),
+            Message::ScrollKick => Task::none(),
+            Message::PageScrollKey(request) => {
+                if self.active_overlay.is_some() {
+                    return Task::none();
+                }
+                match self.page_scroll_target() {
+                    Some(id) => glide_page(id, request),
+                    None => Task::none(),
+                }
+            }
+            Message::SetTileFitMode(cover) if cover == self.ui_prefs.tile_fit_cover => Task::none(),
+            Message::SetTileFitMode(cover) => {
                 let mut prefs = self.ui_prefs.clone();
-                prefs.tile_fit_cover = !prefs.tile_fit_cover;
+                prefs.tile_fit_cover = cover;
                 self.save_ui_prefs(prefs);
                 Task::none()
             }
@@ -4524,6 +5016,7 @@ impl WalloraApp {
                 if mode == BackdropMode::Solid {
                     self.vibrancy_active = false;
                 }
+                let mode = self.dwm_backdrop_mode();
                 if let Some(id) = self.window_id {
                     iced::window::run(id, move |w| wallora_windows::apply_window_vibrancy(w, mode))
                         .map(Message::WindowVibrancyApplied)
@@ -4535,28 +5028,19 @@ impl WalloraApp {
                 let mut prefs = self.ui_prefs.clone();
                 prefs.reduce_motion = Some(enabled);
                 self.save_ui_prefs(prefs);
+                if self.effective_reduce_motion() {
+                    self.sidebar_slide = None;
+                }
                 Task::none()
             }
             Message::ResetReduceMotionToSystem => {
                 let mut prefs = self.ui_prefs.clone();
                 prefs.reduce_motion = None;
                 self.save_ui_prefs(prefs);
-                Task::none()
-            }
-            Message::ToggleMacosTrafficLights(enabled) => {
-                let changed = self.ui_prefs.macos_traffic_lights != enabled;
-                let mut prefs = self.ui_prefs.clone();
-                prefs.macos_traffic_lights = enabled;
-                self.save_ui_prefs(prefs);
-                let layout = self.handle_window_resized(Size::new(
-                    self.layout.window_width,
-                    self.layout.window_height,
-                ));
-                if changed && let Some(id) = self.window_id {
-                    Task::batch([layout, iced::window::toggle_decorations(id)])
-                } else {
-                    layout
+                if self.effective_reduce_motion() {
+                    self.sidebar_slide = None;
                 }
+                Task::none()
             }
             Message::CopyDiagnosticPath(path) => {
                 let expiry = self.show_toast(HudLevel::Info, format!("Copied path: {path}"));
@@ -4629,41 +5113,43 @@ impl WalloraApp {
             }
             Message::DismissNotice => {
                 self.session.set_notice(None);
+                self.notice_hud = None;
                 Task::none()
             }
             Message::DismissToast => {
                 self.toast = None;
                 Task::none()
             }
-            Message::ToastExpired(id) => {
-                let reduce_motion = self.effective_reduce_motion();
-                if let Some(toast) = &mut self.toast
-                    && toast.id == id
-                {
-                    if reduce_motion {
-                        self.toast = None;
-                    } else if toast.fade_started.is_none() {
-                        let now = Instant::now();
-                        toast.fade_started = Some(now);
-                        self.toast_now = now;
-                    }
+            Message::HudTimer(ticket) => self.handle_hud_timer(ticket),
+            Message::HudHover(source, id, hovered) if self.hud_mounted() => {
+                self.hud_hold_changed(source, id, |life, now| life.set_hover(hovered, now))
+            }
+            Message::HudFocus(source, id, focused) if self.hud_mounted() => {
+                self.hud_hold_changed(source, id, |life, now| life.set_focus(focused, now))
+            }
+            Message::HudHover(..) | Message::HudFocus(..) => Task::none(),
+            Message::HudFocusRecheck => {
+                if self.hud_holds_focus() {
+                    self.hud_focus_probe()
+                } else {
+                    Task::none()
                 }
-                Task::none()
             }
             Message::AnimationTick(now) => {
+                // Frames only smooth the picture; removal belongs to the HUD timers.
                 self.hover_anim_now = now;
                 self.toast_now = now;
-                if self.toast.as_ref().is_some_and(|t| {
-                    t.fade_started.is_some_and(|start| {
-                        now.saturating_duration_since(start) >= TOAST_FADE_DURATION
-                    })
-                }) {
-                    self.toast = None;
+                if self
+                    .sidebar_slide
+                    .is_some_and(|slide| !slide.is_active(now))
+                {
+                    self.sidebar_slide = None;
                 }
                 Task::none()
             }
             Message::SearchPresetResolution(val) => {
                 if let Some(draft) = &mut self.search_filters_draft {
+                    draft.atleast_input.clear();
                     draft.resolutions_input = toggle_comma_token(&draft.resolutions_input, &val);
                     draft.error = None;
                 }
@@ -4971,6 +5457,37 @@ impl WalloraApp {
         }
     }
 
+    /// The scrollable that carries the active route's page, if the route has one.
+    fn page_scroll_target(&self) -> Option<Id> {
+        match &self.route {
+            Route::Detail(_) => Some(Id::new(views::detail::METADATA_SCROLL_ID)),
+            Route::Settings => Some(Id::new(views::settings::SCROLL_ID)),
+            Route::Account => Some(Id::new(views::account::SCROLL_ID)),
+            _ => self
+                .active_gallery_kind()
+                .map(|kind| self.gallery_scrollable_id(kind).clone()),
+        }
+    }
+
+    /// Scrolls the active page by a wheel notch that no widget consumed. Uses the same distance as
+    /// Iced's own scrollable (60 px per line) so both paths feel identical.
+    fn scroll_active_page_by_wheel(&mut self, delta: iced::mouse::ScrollDelta) -> Task<Message> {
+        let (dy, eased) = match delta {
+            iced::mouse::ScrollDelta::Lines { y, .. } => (-y * 60.0, true),
+            iced::mouse::ScrollDelta::Pixels { y, .. } => (-y, false),
+        };
+        if dy.abs() <= f32::EPSILON {
+            return Task::none();
+        }
+        match self.page_scroll_target() {
+            // A mouse notch eases like a notch over the page itself; touchpad pixels pass
+            // straight through.
+            Some(id) if eased => glide_page(id, ScrollRequest::By(dy)),
+            Some(id) => operation::scroll_by(id, AbsoluteOffset { x: 0.0, y: dy }),
+            None => Task::none(),
+        }
+    }
+
     fn update_tile_width(&mut self, width_px: u16) -> Task<Message> {
         let width = width_px.clamp(MIN_TILE_TARGET_WIDTH_PX, MAX_TILE_TARGET_WIDTH_PX);
         // Slider drags and zooming at a limit repeat the same value: skip the reflow entirely.
@@ -5030,14 +5547,27 @@ impl WalloraApp {
             let Some(summary) = self.gallery_items(kind).get(idx).cloned() else {
                 return Task::none();
             };
-            let busy = self.detail.as_ref().is_some_and(|d| {
-                matches!(
-                    d.download,
+            if let Some(existing) = &self.detail {
+                let busy = matches!(
+                    existing.download,
                     DetailDownloadState::PickingLocation { .. }
                         | DetailDownloadState::Downloading { .. }
-                )
-            });
-            if busy || self.is_saving_in_background(&summary.id) {
+                );
+                if busy && existing.wallpaper_id == summary.id {
+                    return Task::none();
+                }
+                if matches!(
+                    existing.download,
+                    DetailDownloadState::PickingLocation { .. }
+                ) {
+                    return self
+                        .show_toast(HudLevel::Info, "Finish choosing the save location first");
+                }
+                // A finished or running save of another wallpaper: a running one carries on in
+                // the background, a finished one is dropped.
+                self.clear_detail();
+            }
+            if self.is_saving_in_background(&summary.id) {
                 return Task::none();
             }
             let wallpaper = self
@@ -5346,19 +5876,20 @@ impl WalloraApp {
         };
         let default_name = default_download_filename(wallpaper);
         let id = detail.wallpaper_id.clone();
+        self.inspector_save_results
+            .retain(|(saved, _)| *saved != id);
         let op_id = self.allocate_op_id();
         let scope = self.session.scope();
         let msg_scope = scope.clone();
 
-        let (task, handle) = Task::perform(pick_download_destination(default_name), move |path| {
-            Message::DetailSavePathPicked {
+        let (task, handle) = pick_download_destination(default_name, self.window_id)
+            .map(move |path| Message::DetailSavePathPicked {
                 op_id,
-                scope: msg_scope,
-                id,
+                scope: msg_scope.clone(),
+                id: id.clone(),
                 path,
-            }
-        })
-        .abortable();
+            })
+            .abortable();
 
         if let Some(detail) = &mut self.detail {
             detail.download = DetailDownloadState::PickingLocation {
@@ -5399,6 +5930,10 @@ impl WalloraApp {
             if let Some(detail) = &mut self.detail {
                 detail.download = DetailDownloadState::Idle;
             }
+            if !matches!(self.route, Route::Detail(_)) {
+                // Cancelled from the Inspector: nothing to show, so drop the headless state.
+                self.clear_detail();
+            }
             return if matches!(self.route, Route::Detail(_)) {
                 operation::focus(self.detail_save_focus_id.clone())
             } else {
@@ -5415,19 +5950,7 @@ impl WalloraApp {
             };
             match DownloadRequest::for_wallpaper(wallpaper, destination.clone()) {
                 Ok(req) => req,
-                Err(err) => {
-                    if let Some(detail) = &mut self.detail {
-                        detail.download = DetailDownloadState::Failed {
-                            message: err.user_message(),
-                            part_path: err.part_path().map(PathBuf::from),
-                        };
-                    }
-                    return if matches!(self.route, Route::Detail(_)) {
-                        operation::focus(self.detail_save_focus_id.clone())
-                    } else {
-                        Task::none()
-                    };
-                }
+                Err(err) => return self.finish_save(id, None, Err(err)),
             }
         };
 
@@ -5492,6 +6015,66 @@ impl WalloraApp {
         task
     }
 
+    /// Only called for a validated picker/worker result. A detached completion must never
+    /// clear a different wallpaper's foreground save or move the user's focus.
+    fn finish_save(
+        &mut self,
+        id: WallpaperId,
+        background_target: Option<PathBuf>,
+        result: Result<DownloadOutcome, DownloadError>,
+    ) -> Task<Message> {
+        let (download, expiry) = match result {
+            Ok(outcome) => {
+                let expiry =
+                    self.show_toast(HudLevel::Info, format!("Saved {}", outcome.path.display()));
+                (
+                    DetailDownloadState::Saved {
+                        path: outcome.path,
+                        bytes_written: outcome.bytes_written,
+                        collision_renamed: outcome.collision_renamed,
+                    },
+                    expiry,
+                )
+            }
+            Err(DownloadError::Cancelled { .. }) => (DetailDownloadState::Idle, Task::none()),
+            Err(err) => {
+                let message = err.user_message();
+                let part_path = err.part_path().map(PathBuf::from);
+                let toast = if let Some(target) = &background_target {
+                    let mut toast = format!("Couldn't save {}: {message}", target.display());
+                    if let Some(part) = &part_path {
+                        toast.push_str(&format!(" (partial file kept at {})", part.display()));
+                    }
+                    toast
+                } else {
+                    message.clone()
+                };
+                (
+                    DetailDownloadState::Failed { message, part_path },
+                    self.show_toast(HudLevel::Error, toast),
+                )
+            }
+        };
+
+        if background_target.is_none()
+            && let Some(detail) = &mut self.detail
+        {
+            if matches!(self.route, Route::Detail(_)) {
+                detail.download = download;
+                return Task::batch([operation::focus(self.detail_save_focus_id.clone()), expiry]);
+            }
+            // Drop the Inspector's headless Detail without detaching a finished worker.
+            detail.download = DetailDownloadState::Idle;
+            self.clear_detail();
+        }
+        if !matches!(download, DetailDownloadState::Idle) {
+            self.inspector_save_results.insert(0, (id, download));
+            self.inspector_save_results
+                .truncate(MAX_INSPECTOR_SAVE_RESULTS);
+        }
+        expiry
+    }
+
     fn cancel_detail_download(&mut self) {
         let Some(detail) = &mut self.detail else {
             return;
@@ -5518,17 +6101,39 @@ impl WalloraApp {
         })
     }
 
+    fn toggle_sidebar_at(&mut self, now: Instant) -> Task<Message> {
+        let was_visible = self.layout.sidebar_visible;
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        let size = Size::new(self.layout.window_width, self.layout.window_height);
+        let task = self.handle_window_resized(size);
+        let visible = self.layout.sidebar_visible;
+        if was_visible != visible && !self.effective_reduce_motion() {
+            let mut slide = self
+                .sidebar_slide
+                .unwrap_or_else(|| motion::Transition::at(f32::from(u8::from(was_visible)), now));
+            let (duration, curve) = if visible {
+                (motion::MEDIUM, motion::Curve::Out)
+            } else {
+                (motion::exit_of(motion::MEDIUM), motion::Curve::In)
+            };
+            slide.retarget(f32::from(u8::from(visible)), now, duration, curve);
+            self.sidebar_slide = Some(slide);
+            self.hover_anim_now = now;
+        }
+        task
+    }
+
     fn handle_window_resized(&mut self, size: Size) -> Task<Message> {
+        // Minimising reports a degenerate size; keep the real layout until the window returns.
+        if size.width < 1.0 || size.height < 1.0 {
+            return Task::none();
+        }
         let was_docked = self.layout.inspector_docked;
-        let menu_was_open = self.active_overlay == Some(ActiveOverlay::CompactMenu);
         self.apply_layout_metrics(size);
         if !self.layout.inspector_docked {
             self.inspector_in_flight = None;
         }
         let mut tasks = Vec::new();
-        if menu_was_open && self.active_overlay.is_none() {
-            tasks.push(operation::focus(self.header_ids.settings.clone()));
-        }
         if let Some(kind) = self.active_gallery_kind() {
             tasks.push(self.clamp_gallery_scroll(kind));
             tasks.push(self.sync_gallery_thumbnails(kind));
@@ -5689,8 +6294,12 @@ impl WalloraApp {
 
     fn submit_search(&mut self) -> Task<Message> {
         let base = self.search.controller.filters().clone();
+        self.submit_search_with_filters(&base)
+    }
+
+    fn submit_search_with_filters(&mut self, base: &DiscoveryFilters) -> Task<Message> {
         let next_filters = match Self::parse_search_filter_inputs_from(
-            &base,
+            base,
             &self.search_atleast_input,
             &self.search_resolutions_input,
             &self.search_ratios_input,
@@ -5718,6 +6327,27 @@ impl WalloraApp {
             .then(|| self.search.controller.refresh())
         });
         match req {
+            Some(req) => self.reload_gallery(GalleryKind::Search, req),
+            None => Task::none(),
+        }
+    }
+
+    /// Resets only the filters to the session defaults. The typed query and the committed terms
+    /// stay, so "No wallpapers match" followed by "Clear filters" never discards the search.
+    fn clear_search_filters(&mut self) -> Task<Message> {
+        self.clear_overlay_and_draft();
+        self.similarity_context = None;
+        let defaults = self.session.browse_defaults();
+        self.search_atleast_input.clear();
+        self.search_resolutions_input = format_resolutions(&defaults.resolutions);
+        self.search_ratios_input = format_ratios(&defaults.aspect_ratios);
+        self.search_colors_input.clear();
+        self.search_filter_error = None;
+        match self
+            .search
+            .controller
+            .set_filters(DiscoveryFilters::from_defaults(&defaults))
+        {
             Some(req) => self.reload_gallery(GalleryKind::Search, req),
             None => Task::none(),
         }
@@ -5879,6 +6509,27 @@ impl WalloraApp {
         Some(self.inspector_cache.get(&summary.id).unwrap_or(summary))
     }
 
+    fn inspector_download(&self, id: &WallpaperId) -> DetailDownloadView<'_> {
+        if let Some(detail) = self
+            .detail
+            .as_ref()
+            .filter(|detail| detail.wallpaper_id == *id)
+        {
+            return detail.download.view();
+        }
+        if let Some(save) = self.background_saves.iter().find(|save| save.id == *id) {
+            return DetailDownloadView::Downloading {
+                target: &save.target,
+                bytes_written: save.bytes_written,
+                total_bytes: save.total_bytes,
+            };
+        }
+        self.inspector_save_results
+            .iter()
+            .find(|(saved, _)| saved == id)
+            .map_or(DetailDownloadView::Idle, |(_, download)| download.view())
+    }
+
     fn detail_view_state(&self, is_guest: bool) -> DetailViewState<'_> {
         let Some(detail) = &self.detail else {
             unreachable!("Route::Detail always holds DetailState");
@@ -5908,33 +6559,7 @@ impl WalloraApp {
                 message: message.as_str(),
             },
         };
-        let download = match &detail.download {
-            DetailDownloadState::Idle => DetailDownloadView::Idle,
-            DetailDownloadState::PickingLocation { .. } => DetailDownloadView::PickingLocation,
-            DetailDownloadState::Downloading {
-                target,
-                bytes_written,
-                total_bytes,
-                ..
-            } => DetailDownloadView::Downloading {
-                target: target.as_path(),
-                bytes_written: *bytes_written,
-                total_bytes: *total_bytes,
-            },
-            DetailDownloadState::Saved {
-                path,
-                bytes_written,
-                collision_renamed,
-            } => DetailDownloadView::Saved {
-                path: path.as_path(),
-                bytes_written: *bytes_written,
-                collision_renamed: *collision_renamed,
-            },
-            DetailDownloadState::Failed { message, part_path } => DetailDownloadView::Failed {
-                message: message.as_str(),
-                part_path: part_path.as_deref(),
-            },
-        };
+        let download = detail.download.view();
         let items = self.gallery_items(detail.return_to);
         let current_pos = items.iter().position(|w| w.id == detail.wallpaper_id);
         let can_step_prev = current_pos.is_some_and(|idx| idx > 0);
@@ -5952,6 +6577,7 @@ impl WalloraApp {
             offline_cached_visible: self.detail_offline_cached_visible(),
             compact_layout: self.layout.is_compact_width() || self.layout.compact_height,
             compact_height: self.layout.compact_height,
+            narrow_toolbar: self.layout.window_width < views::detail::NARROW_TOOLBAR_WIDTH,
             back_focus_id: &self.detail_back_focus_id,
             save_focus_id: &self.detail_save_focus_id,
             preview,
@@ -5961,7 +6587,7 @@ impl WalloraApp {
             can_step_prev,
             can_step_next,
             web_tools_expanded: self.detail_web_tools_expanded,
-            solid_fallback: self.ui_prefs.backdrop_mode == BackdropMode::Solid,
+            solid_fallback: !self.glass_appearance().shader_chrome(),
             download,
             default_filename,
             copy_feedback: detail.copy_feedback.as_deref(),
@@ -5969,11 +6595,15 @@ impl WalloraApp {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
+        // Widgets built below (page scrollers, overlays) read this to ease or land at once.
+        crate::widgets::motion::set_reduced(self.effective_reduce_motion());
         let compact_width = self.layout.is_compact_width();
-        let appearance = self.surface_appearance();
-        let solid_fallback = self.ui_prefs.backdrop_mode == BackdropMode::Solid;
+        let glass_ctx = self.glass_ctx();
+        // One switch for every shader: high contrast, frosted fallback and the kill switch all
+        // draw CPU gradients and quads, so no WGSL (glass or aurora) runs.
+        let solid_fallback = !self.glass_appearance().shader_chrome();
         let nav_padding = if compact_width { [6, 9] } else { [8, 13] };
-        let nav_text_size = if compact_width { 12 } else { 13 };
+        let nav_text_size: u32 = if compact_width { 12 } else { 13 };
         let nav_spacing = if compact_width { 6 } else { 8 };
 
         let scope = self.session.scope();
@@ -6005,11 +6635,17 @@ impl WalloraApp {
                 tile_fit_cover: self.ui_prefs.tile_fit_cover,
                 always_show_meta: self.ui_prefs.always_show_tile_meta,
                 solid_fallback,
+                glass: glass_ctx,
                 is_guest,
                 offline_cached_visible: self.gallery_offline_cached_visible(GalleryKind::Home),
                 site_gaps_expanded: self.home_site_gaps_expanded,
                 compact_height: self.layout.compact_height,
                 compact_width,
+                compact_links_drawer_max: views::compact_drawer_max(
+                    self.compact_drawer_region_height(),
+                    views::home::HOME_LINKS_DRAWER_MAX_COMPACT,
+                    views::home::LINKS_DRAWER_CHROME,
+                ),
                 thumbnail_state: |wallpaper| self.home.thumbnail_state(&wallpaper.id),
             }),
             Route::Search => views::search::view(views::search::SearchViewState {
@@ -6024,6 +6660,9 @@ impl WalloraApp {
                 compact_width,
                 compact_height: self.layout.compact_height,
                 similarity_handoff_id,
+                filters_modified: *self.search.controller.filters()
+                    != DiscoveryFilters::from_defaults(&self.session.browse_defaults()),
+                filter_error: self.search_filter_error.as_deref(),
                 controller: &self.search.controller,
                 scrollable_id: &self.search.scrollable_id,
                 gallery_focus_id: &self.search.focus_id,
@@ -6050,6 +6689,9 @@ impl WalloraApp {
                         .gallery_offline_cached_visible(GalleryKind::Collections),
                     compact_width,
                     compact_height: self.layout.compact_height,
+                    compact_options_open: self.compact_options_open(),
+                    options_drawer_max: self
+                        .compact_options_drawer_max(views::collections::OPEN_OPTIONS_CHROME),
                     refresh_busy: self.refresh_in_flight.is_some(),
                     scrollable_id: &self.collections.scrollable_id,
                     gallery_focus_id: &self.collections.focus_id,
@@ -6070,6 +6712,9 @@ impl WalloraApp {
                 selectable_purity: selectable,
                 is_guest,
                 offline_cached_visible: self.gallery_offline_cached_visible(GalleryKind::Tag),
+                compact_height: self.layout.compact_height,
+                compact_options_open: self.compact_options_open(),
+                options_drawer_max: self.compact_options_drawer_max(views::TOOLBAR_DRAWER_CHROME),
                 scrollable_id: &self.tag.scrollable_id,
                 gallery_focus_id: &self.tag.focus_id,
                 retry_focus_id: &self.tag.retry_focus_id,
@@ -6088,6 +6733,9 @@ impl WalloraApp {
                 selectable_purity: selectable,
                 is_guest,
                 offline_cached_visible: self.gallery_offline_cached_visible(GalleryKind::Uploader),
+                compact_height: self.layout.compact_height,
+                compact_options_open: self.compact_options_open(),
+                options_drawer_max: self.compact_options_drawer_max(views::TOOLBAR_DRAWER_CHROME),
                 scrollable_id: &self.uploader.scrollable_id,
                 gallery_focus_id: &self.uploader.focus_id,
                 retry_focus_id: &self.uploader.retry_focus_id,
@@ -6105,15 +6753,19 @@ impl WalloraApp {
                 session: &self.session,
                 username_input: &self.username_input,
                 api_key_input: &self.api_key_input,
+                sign_in_error: self.sign_in_error.as_deref(),
                 sign_in_busy: self.sign_in_in_flight.is_some(),
                 refresh_busy: self.refresh_in_flight.is_some(),
-                solid_fallback,
+                content_width: self.layout.body_width(),
             }),
             Route::Settings => views::settings::view(views::settings::SettingsViewState {
+                content_width: self.layout.body_width(),
                 paths: &self.paths,
                 session: &self.session,
                 ui_prefs: &self.ui_prefs,
-                vibrancy_active: self.vibrancy_active,
+                active_section: self.settings_active_section,
+                vibrancy_active: glass_ctx.appearance.dwm_active,
+                glass_mode: glass_ctx.appearance.mode,
                 system_reduced_motion: self.system_reduced_motion,
                 proxy_mode: self.proxy_mode,
                 proxy_url_input: &self.proxy_url_input,
@@ -6127,13 +6779,38 @@ impl WalloraApp {
             }),
         };
 
-        let content = container(body)
-            .padding([
-                self.layout.vertical_gutter as u16,
-                self.layout.horizontal_gutter as u16,
-            ])
-            .width(Length::Fill)
-            .height(Length::Fill);
+        // The gutters, page header and any pane that is not itself scrollable sit outside the page
+        // scrollable. The mouse area runs after its child, so it only sees wheel notches nothing
+        // below consumed and hands them to the page scroller instead of letting the wheel go dead.
+        let has_gallery = self.active_gallery_kind().is_some()
+            && (self.route != Route::Collections
+                || self.collections.controller.selected_collection().is_some());
+        let readable_body = container(
+            container(body)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(if matches!(self.route, Route::Settings | Route::Account) {
+                    glass::PANE_INSET
+                } else {
+                    0.0
+                })
+                .style(crate::theme::reading_pane_style(
+                    glass_ctx.appearance.dwm_active && !has_gallery,
+                )),
+        )
+        .padding([
+            self.layout.vertical_gutter as u16,
+            self.layout.horizontal_gutter as u16,
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill);
+        let content = Reveal::route(
+            mouse_area(readable_body).on_scroll(Message::PageWheel),
+            self.route_epoch,
+            self.route_dir,
+            self.effective_reduce_motion(),
+            Color::BLACK,
+        );
 
         let active_gallery = self.active_gallery_kind();
         let inspector_pane: Option<Element<'_, Message>> = if let Some(kind) = active_gallery
@@ -6158,13 +6835,9 @@ impl WalloraApp {
                 }
                 None => (ThumbnailViewState::Loading, false, false),
             };
-            let dl_busy = self.detail.as_ref().is_some_and(|d| {
-                matches!(
-                    d.download,
-                    DetailDownloadState::PickingLocation { .. }
-                        | DetailDownloadState::Downloading { .. }
-                )
-            }) || selected_wp.is_some_and(|wp| self.is_saving_in_background(&wp.id));
+            let download = selected_wp.map_or(DetailDownloadView::Idle, |wp| {
+                self.inspector_download(&wp.id)
+            });
             Some(
                 ViewFrame::collapsed(
                     !self.layout.inspector_docked,
@@ -6179,9 +6852,9 @@ impl WalloraApp {
                         }),
                         metadata_loading: meta_loading,
                         has_full_metadata: has_full,
-                        download_busy: dl_busy,
+                        download,
                         solid_fallback,
-                        appearance,
+                        glass: glass_ctx,
                     }),
                 )
                 .into(),
@@ -6190,53 +6863,43 @@ impl WalloraApp {
             None
         };
 
-        // `parent_leading` is the padding already left of the controls in each placement, so all
-        // placements put the first dot at the same distance from the window edge.
-        let caption_controls = |parent_leading: f32| {
+        // `bar_height` is the title bar the discs are centred in and `parent_leading` the padding
+        // already left of the controls, so every placement puts the first disc at the native
+        // inset for its bar height.
+        let caption_controls = |bar_height: f32, parent_leading: f32| {
             traffic_lights(
                 self.traffic_lights_hovered,
                 self.window_active,
                 self.window_maximized,
-                parent_leading,
+                TrafficPlacement {
+                    bar_height,
+                    parent_leading,
+                },
                 Message::TrafficLightsHover,
                 Message::WindowCloseRequested,
                 Message::WindowMinimizeRequested,
-                Message::WindowToggleMaximizeRequested,
+                Some(Message::WindowToggleMaximizeRequested),
+                self.hud_mounted()
+                    .then_some((&self.snap_layout, self.scale_factor())),
             )
         };
-        let (sidebar, header) = if self.layout.sidebar_visible {
-            let mut title_bar = row![].spacing(10).align_y(Alignment::Center);
-            if self.ui_prefs.macos_traffic_lights {
-                title_bar = title_bar.push(caption_controls(SIDEBAR_PADDING));
-            }
-            title_bar = title_bar.push(
-                text("Wallora")
-                    .size(16)
-                    .font(FONT_SEMIBOLD)
-                    .color(palette::TEXT_PRIMARY)
-                    .width(Length::Fill),
-            );
-            let drag_header = container(window_drag_bar(
-                title_bar,
-                Message::WindowDragStart,
-                Message::WindowToggleMaximizeRequested,
-            ))
-            .width(Length::Fill);
-
+        let sidebar_progress = self.sidebar_progress();
+        let sidebar: Element<'_, Message> = if self.layout.sidebar_visible || sidebar_progress > 0.0
+        {
             let account_badge = match self.session.active_account() {
                 Some(acct) => ellipsize_username(&acct.username, 12),
                 None => "Guest".to_string(),
             };
 
             let sidebar_nav = column![
-                text("DISCOVER")
+                text("Library")
                     .size(11)
                     .font(FONT_SEMIBOLD)
                     .color(palette::TEXT_SECONDARY),
                 sidebar_nav_item(
                     self.header_ids.home.clone(),
-                    Icon::Sparkles,
-                    "Browse",
+                    Icon::Artwork,
+                    Route::Home.label(),
                     None,
                     self.route == Route::Home,
                     Message::Navigate(Route::Home),
@@ -6257,20 +6920,24 @@ impl WalloraApp {
                     self.route == Route::Collections,
                     Message::Navigate(Route::Collections),
                 ),
-                Space::new().height(6),
-                toolbar_pill_button(
+                Space::new().height(Length::Fixed(9.0)),
+                text("Sources")
+                    .size(11)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette::TEXT_SECONDARY),
+                sidebar_nav_item(
                     self.header_ids.wallhaven_hub_button.clone(),
                     Icon::Globe,
-                    "On Wallhaven",
+                    "On wallhaven.cc",
+                    None,
                     self.active_overlay == Some(ActiveOverlay::WallhavenHub),
-                    Some(Message::ToggleWallhavenHub),
+                    Message::ToggleWallhavenHub,
                 ),
                 Space::new().height(if self.layout.compact_height {
-                    Length::Fixed(6.0)
+                    Length::Fixed(8.0)
                 } else {
                     Length::Fill
                 }),
-                rule::horizontal(1).style(subtle_rule_style()),
                 sidebar_nav_item(
                     self.header_ids.account.clone(),
                     Icon::User,
@@ -6288,7 +6955,7 @@ impl WalloraApp {
                     Message::Navigate(Route::Settings),
                 ),
             ]
-            .spacing(4);
+            .spacing(3);
             let sidebar_nav: Element<'_, Message> = if self.layout.compact_height {
                 scrollable(container(sidebar_nav).padding(4))
                     .style(crate::theme::slim_scrollable_style())
@@ -6296,81 +6963,96 @@ impl WalloraApp {
             } else {
                 sidebar_nav.into()
             };
-            let sidebar = container(column![drag_header, sidebar_nav].spacing(12))
-                .padding(SIDEBAR_PADDING)
+            // The sidebar floats as one glass panel inset from the window edge. The column keeps
+            // its full `SIDEBAR_WIDTH` so the layout metrics stay valid.
+            let nav_inset = SIDEBAR_PADDING - SIDEBAR_TITLE_INSET;
+            let sidebar_panel = glass_panel(
+                container(container(sidebar_nav).padding(iced::Padding {
+                    top: 4.0,
+                    right: nav_inset,
+                    bottom: 0.0,
+                    left: nav_inset,
+                }))
+                .padding(iced::Padding {
+                    top: SIDEBAR_TITLE_INSET,
+                    right: SIDEBAR_TITLE_INSET,
+                    bottom: SIDEBAR_PADDING,
+                    left: SIDEBAR_TITLE_INSET,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill),
+                glass_ctx,
+            )
+            .radius(glass::RADIUS_PANEL)
+            .large(true)
+            .shadows(glass::SHADOW_PANEL);
+            let sidebar = container(sidebar_panel)
+                .padding(iced::Padding {
+                    top: glass::FLOAT_INSET,
+                    right: 0.0,
+                    bottom: glass::FLOAT_INSET,
+                    left: glass::FLOAT_INSET,
+                })
                 .width(Length::Fixed(SIDEBAR_WIDTH))
-                .height(Length::Fill)
-                .style(sidebar_style(appearance));
+                .height(Length::Fill);
+            Reveal::sidebar(
+                ViewFrame::inert(!self.layout.sidebar_visible, sidebar),
+                SIDEBAR_WIDTH,
+                sidebar_progress,
+            )
+            .into()
+        } else {
+            Space::new().into()
+        };
 
-            let mut top_toolbar = row![
-                toolbar_icon_button(
-                    self.header_ids.sidebar_toggle.clone(),
-                    Icon::SidebarLeft,
-                    "Toggle Sidebar (Ctrl+\\)",
-                    true,
-                    Some(Message::ToggleSidebar),
-                ),
-                toolbar_pill_button(
+        let header: Element<'_, Message> = if self.layout.sidebar_visible {
+            // The window is always undecorated: the title row carries the traffic lights.
+            let mut top_toolbar = row![].spacing(8).align_y(Alignment::Center);
+            top_toolbar = top_toolbar.push(caption_controls(
+                UNIFIED_TITLEBAR_HEIGHT,
+                glass::FLOAT_INSET,
+            ));
+            top_toolbar = top_toolbar.push(toolbar_icon_button(
+                self.header_ids.sidebar_toggle.clone(),
+                Icon::SidebarLeft,
+                "Hide Sidebar (Ctrl+\\)",
+                false,
+                Some(Message::ToggleSidebar),
+            ));
+            top_toolbar = top_toolbar.push(window_drag_bar(
+                text("Wallora")
+                    .size(15)
+                    .font(FONT_SEMIBOLD)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(36.0))
+                    .align_y(Alignment::Center),
+                Message::WindowDragStart,
+                Message::WindowToggleMaximizeRequested,
+            ));
+            let top_toolbar = top_toolbar
+                .push(toolbar_pill_button(
                     self.header_ids.spotlight_button.clone(),
                     Icon::Search,
-                    "Spotlight  Ctrl+K",
+                    "Quick search",
                     self.active_overlay == Some(ActiveOverlay::Spotlight),
                     Some(Message::OpenSpotlight),
-                ),
-                container(window_drag_bar(
-                    Space::new().width(Length::Fill).height(Length::Fixed(34.0)),
-                    Message::WindowDragStart,
-                    Message::WindowToggleMaximizeRequested,
                 ))
-                .width(Length::Fill),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-            if active_gallery.is_some() {
-                top_toolbar = top_toolbar
-                    .push(zoom_slider_pill(
-                        self.ui_prefs.tile_target_width_px,
-                        Message::SetTileTargetWidth,
-                    ))
-                    .push(toolbar_icon_button(
-                        self.header_ids.tile_fit_toggle.clone(),
-                        if self.ui_prefs.tile_fit_cover {
-                            Icon::AspectFill
-                        } else {
-                            Icon::AspectFit
-                        },
-                        "Toggle Cover / Contain Tile Framing",
-                        !self.ui_prefs.tile_fit_cover,
-                        Some(Message::ToggleTileFitMode),
-                    ));
-            }
-
-            top_toolbar = top_toolbar.push(toolbar_icon_button(
-                self.header_ids.shortcut_help_button.clone(),
-                Icon::Keyboard,
-                "Keyboard Shortcuts (?)",
-                self.active_overlay == Some(ActiveOverlay::ShortcutHelp),
-                Some(Message::OpenShortcutHelp),
-            ));
-
-            if active_gallery.is_some() && self.layout.can_dock_inspector() {
-                top_toolbar = top_toolbar.push(toolbar_icon_button(
-                    self.header_ids.inspector_toggle.clone(),
-                    Icon::InspectorRight,
-                    "Toggle Live Inspector (I)",
-                    self.ui_prefs.inspector_open,
-                    Some(Message::ToggleInspector),
+                .push(toolbar_pill_button(
+                    self.header_ids.compact_menu_button.clone(),
+                    Icon::Sliders,
+                    "View",
+                    self.active_overlay == Some(ActiveOverlay::CompactMenu),
+                    Some(Message::ToggleCompactMenu),
                 ));
-            }
-
             let toolbar_strip = container(top_toolbar)
-                .padding([7, self.layout.horizontal_gutter as u16])
+                .padding([0, glass::FLOAT_INSET as u16])
+                .center_y(Length::Fixed(UNIFIED_TITLEBAR_HEIGHT))
                 .width(Length::Fill)
-                .height(Length::Fixed(48.0))
-                .style(toolbar_style(appearance));
+                .style(crate::theme::reading_tint_style(
+                    glass_ctx.appearance.dwm_active,
+                ));
 
-            (Element::from(sidebar), Element::from(toolbar_strip))
+            toolbar_strip.into()
         } else {
             let primary_nav = [
                 (Route::Home, self.header_ids.home.clone()),
@@ -6380,112 +7062,84 @@ impl WalloraApp {
             .into_iter()
             .fold(row![].spacing(nav_spacing), |r, (route, id)| {
                 let active = self.route == route;
-                let btn = button(text(route.label()).size(nav_text_size).font(if active {
-                    FONT_SEMIBOLD
-                } else {
-                    FONT_REGULAR
-                }))
+                let btn = button(text(route.label()).size(nav_text_size).font(font_for_size(
+                    nav_text_size,
+                    if active { FONT_SEMIBOLD } else { FONT_MEDIUM },
+                )))
                 .padding(nav_padding)
                 .style(pill_button_style(active));
-                r.push(focusable_button(id, btn, Some(Message::Navigate(route))))
+                r.push(focusable_button_with_radius(
+                    id,
+                    btn,
+                    Some(Message::Navigate(route)),
+                    999.0,
+                ))
             });
 
             let account_active = self.route == Route::Account;
-            let account_label: Element<'_, Message> = match self.session.active_account() {
-                Some(account) => {
-                    let short_name = ellipsize_username(
+            let tiny_header = self.layout.window_width < 500.0;
+            let display_name = self
+                .session
+                .active_account()
+                .map(|account| {
+                    ellipsize_username(
                         &account.username,
-                        self.layout.header_account_max_chars(),
-                    );
-                    let name_color = if account.verification.is_verified() {
-                        palette::SUCCESS
+                        if tiny_header {
+                            8
+                        } else {
+                            self.layout.header_account_max_chars()
+                        },
+                    )
+                })
+                .unwrap_or_else(|| "Guest".to_string());
+            let account_btn = focusable_button_with_radius(
+                self.header_ids.account.clone(),
+                button(
+                    text(if tiny_header {
+                        display_name
                     } else {
-                        palette::WARNING
-                    };
-                    row![
-                        text("Account:")
-                            .size(nav_text_size)
-                            .color(palette::TEXT_SECONDARY),
-                        text(short_name)
-                            .size(nav_text_size)
-                            .font(if account_active {
-                                FONT_SEMIBOLD
-                            } else {
-                                FONT_REGULAR
-                            })
-                            .color(name_color),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center)
-                    .into()
-                }
-                None => row![
-                    text("Account:")
-                        .size(nav_text_size)
-                        .color(palette::TEXT_SECONDARY),
-                    text("Guest")
-                        .size(nav_text_size)
-                        .font(if account_active {
+                        format!("Account: {display_name}")
+                    })
+                    .size(nav_text_size)
+                    .font(font_for_size(
+                        nav_text_size,
+                        if account_active {
                             FONT_SEMIBOLD
                         } else {
-                            FONT_REGULAR
-                        })
-                        .color(palette::TEXT_PRIMARY),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center)
-                .into(),
-            };
-            let account_btn = focusable_button(
-                self.header_ids.account.clone(),
-                button(account_label)
-                    .padding(nav_padding)
-                    .style(pill_button_style(account_active)),
+                            FONT_MEDIUM
+                        },
+                    )),
+                )
+                .padding(nav_padding)
+                .style(pill_button_style(account_active)),
                 Some(Message::Navigate(Route::Account)),
+                999.0,
             );
 
-            let trailing_action: Element<'_, Message> = if self.layout.show_settings_in_menu() {
-                let menu_open = self.active_overlay == Some(ActiveOverlay::CompactMenu);
-                focusable_button(
-                    self.header_ids.compact_menu_button.clone(),
-                    button(
-                        text(if menu_open { "Close" } else { "Menu" })
-                            .size(nav_text_size)
-                            .font(if menu_open {
-                                FONT_SEMIBOLD
-                            } else {
-                                FONT_REGULAR
-                            }),
-                    )
-                    .padding(nav_padding)
-                    .style(pill_button_style(menu_open)),
-                    Some(Message::ToggleCompactMenu),
-                )
-            } else {
-                let settings_active = self.route == Route::Settings;
-                focusable_button(
-                    self.header_ids.settings.clone(),
-                    button(
-                        text("Settings")
-                            .size(nav_text_size)
-                            .font(if settings_active {
-                                FONT_SEMIBOLD
-                            } else {
-                                FONT_REGULAR
-                            }),
-                    )
-                    .padding(nav_padding)
-                    .style(pill_button_style(settings_active)),
-                    Some(Message::Navigate(Route::Settings)),
-                )
-            };
-
             let mut header_row = row![].spacing(nav_spacing).align_y(Alignment::Center);
-            let separate_caption =
-                self.ui_prefs.macos_traffic_lights && self.layout.show_settings_in_menu();
-            let caption_inline = self.ui_prefs.macos_traffic_lights && !separate_caption;
+            let separate_caption = self.separate_caption_row_for(&self.layout);
+            let caption_inline = !separate_caption;
+            let header_v = if self.layout.compact_height || compact_width {
+                6.0
+            } else {
+                8.0
+            };
+            // The floating capsule sits inside this margin; the inner padding is the old header
+            // padding minus it, so the header keeps its height.
+            let margin_v = 3.0_f32.min(header_v);
+            let margin_h = 6.0_f32.min(self.layout.horizontal_gutter);
             if caption_inline {
-                header_row = header_row.push(caption_controls(0.0));
+                // The row is as tall as its tallest control: the caption target, a nav pill
+                // (vertical padding plus a 1.3 line-height label) or a 30 px toolbar button.
+                let nav_pill_height = if compact_width {
+                    2.0 * 6.0 + 1.3 * 12.0
+                } else {
+                    2.0 * 8.0 + 1.3 * 13.0
+                };
+                // Compact Quick search is present at every width.
+                let row_height = CAPTION_TARGET_SIZE.max(nav_pill_height).max(30.0);
+                header_row =
+                    header_row.push(caption_controls(header_v * 2.0 + row_height, margin_h));
             }
             if self.layout.breakpoint == ShellBreakpoint::Expanded {
                 header_row = header_row.push(toolbar_icon_button(
@@ -6512,18 +7166,53 @@ impl WalloraApp {
                     Some(Message::ToggleInspector),
                 ));
             }
+            let spacer = Space::new().width(Length::Fill).height(Length::Fixed(28.0));
+            header_row = header_row.push(primary_nav);
+            header_row = header_row.push(window_drag_bar(
+                spacer,
+                Message::WindowDragStart,
+                Message::WindowToggleMaximizeRequested,
+            ));
+            header_row = header_row.push(account_btn);
+            if !self.layout.show_settings_in_menu() {
+                header_row = header_row.push(focusable_button_with_radius(
+                    self.header_ids.settings.clone(),
+                    button(
+                        text("Settings")
+                            .size(nav_text_size)
+                            .font(font_for_size(nav_text_size, FONT_MEDIUM)),
+                    )
+                    .padding(nav_padding)
+                    .style(pill_button_style(self.route == Route::Settings)),
+                    Some(Message::Navigate(Route::Settings)),
+                    999.0,
+                ));
+            }
             header_row = header_row
-                .push(primary_nav)
-                .push(
-                    container(window_drag_bar(
-                        Space::new().width(Length::Fill).height(Length::Fixed(28.0)),
-                        Message::WindowDragStart,
-                        Message::WindowToggleMaximizeRequested,
-                    ))
-                    .width(Length::Fill),
-                )
-                .push(account_btn)
-                .push(trailing_action);
+                .push(toolbar_icon_button(
+                    self.header_ids.spotlight_button.clone(),
+                    Icon::Search,
+                    "Quick search (Ctrl+K)",
+                    false,
+                    Some(Message::OpenSpotlight),
+                ))
+                .push(if tiny_header {
+                    toolbar_icon_button(
+                        self.header_ids.compact_menu_button.clone(),
+                        Icon::Sliders,
+                        "View options",
+                        self.active_overlay == Some(ActiveOverlay::CompactMenu),
+                        Some(Message::ToggleCompactMenu),
+                    )
+                } else {
+                    toolbar_pill_button(
+                        self.header_ids.compact_menu_button.clone(),
+                        Icon::Sliders,
+                        "View",
+                        self.active_overlay == Some(ActiveOverlay::CompactMenu),
+                        Some(Message::ToggleCompactMenu),
+                    )
+                });
 
             let mut header_rows = column![];
             if separate_caption {
@@ -6531,7 +7220,7 @@ impl WalloraApp {
                     row![
                         // The caption pads itself to the shared inset, so the row adds no left
                         // padding (a wider gutter would push the dots past it).
-                        caption_controls(0.0),
+                        caption_controls(6.0 + CAPTION_TARGET_SIZE + 6.0, 0.0),
                         window_drag_bar(
                             Space::new().width(Length::Fill).height(CAPTION_TARGET_SIZE),
                             Message::WindowDragStart,
@@ -6546,27 +7235,37 @@ impl WalloraApp {
                     }),
                 );
             }
-            let header_v = if self.layout.compact_height || compact_width {
-                6.0
-            } else {
-                8.0
-            };
-            let header = container(header_row)
+            // One floating capsule. The outer margin plus the inner padding add up to the old
+            // header padding, so the header keeps its height.
+            let header_capsule = glass_panel(
+                container(header_row)
+                    .padding(iced::Padding {
+                        top: header_v - margin_v,
+                        bottom: header_v - margin_v,
+                        right: self.layout.horizontal_gutter - margin_h,
+                        left: if caption_inline {
+                            0.0
+                        } else {
+                            self.layout.horizontal_gutter - margin_h
+                        },
+                    })
+                    .width(Length::Fill),
+                glass_ctx,
+            )
+            .radius(glass::RADIUS_PANEL)
+            .large(false)
+            .shadows(glass::SHADOW_CAPSULE);
+            let header = container(header_capsule)
                 .padding(iced::Padding {
-                    top: header_v,
-                    bottom: header_v,
-                    right: self.layout.horizontal_gutter,
-                    left: if caption_inline {
-                        0.0
-                    } else {
-                        self.layout.horizontal_gutter
-                    },
+                    top: margin_v,
+                    bottom: margin_v,
+                    right: margin_h,
+                    left: margin_h,
                 })
-                .width(Length::Fill)
-                .style(toolbar_style(appearance));
+                .width(Length::Fill);
             header_rows = header_rows.push(header);
 
-            (Space::new().into(), header_rows.into())
+            header_rows.into()
         };
 
         // Keep the route and its state in the same slot when navigation reflows.
@@ -6574,155 +7273,183 @@ impl WalloraApp {
         if let Some(inspector) = inspector_pane {
             workspace_row = workspace_row.push(inspector);
         }
-        let workspace = column![header, workspace_row]
-            .width(Length::Fill)
-            .height(Length::Fill);
-        let base_shell = container(
-            row![sidebar, workspace]
+        let base_shell = column![
+            header,
+            row![sidebar, workspace_row]
                 .width(Length::Fill)
                 .height(Length::Fill),
-        )
+        ]
         .width(Length::Fill)
-        .height(Length::Fill)
-        .style(canvas_backdrop_style(appearance));
+        .height(Length::Fill);
 
-        let hud_layer: Option<Element<'_, Message>> = if let Some(notice) = self.session.notice() {
-            let level = match notice.level {
-                NoticeLevel::Info => HudLevel::Info,
-                NoticeLevel::Warning => HudLevel::Warning,
-                NoticeLevel::Error => HudLevel::Error,
-            };
-            Some(
-                column![
-                    Space::new().height(Length::Fill),
+        // A session notice and a toast can be visible together: the notice no longer hides
+        // queued toasts. Each pill owns its own lifetime, hover hold and dismiss control.
+        let now = self.toast_now;
+        let notice_pill =
+            self.session
+                .notice()
+                .zip(self.notice_hud.as_ref())
+                .map(|(notice, hud)| {
                     dynamic_island_hud(
-                        level,
+                        hud.life.id,
+                        hud_level_for(notice.level),
                         notice.message.as_str(),
                         self.header_ids.hud_dismiss.clone(),
                         Message::DismissNotice,
-                        1.0,
-                    ),
+                        Message::PageWheel,
+                        |held| Message::HudHover(HudSource::Notice, hud.life.id, held),
+                        hud.life.alpha(now),
+                        hud.life.rise(now),
+                        glass_ctx,
+                    )
+                });
+        let toast_pill = self.toast.as_ref().map(|toast| {
+            dynamic_island_hud(
+                toast.life.id,
+                toast.level,
+                toast.message.as_str(),
+                self.header_ids.toast_dismiss.clone(),
+                Message::DismissToast,
+                Message::PageWheel,
+                |held| Message::HudHover(HudSource::Toast, toast.life.id, held),
+                toast.life.alpha(now),
+                toast.life.rise(now),
+                glass_ctx,
+            )
+        });
+
+        // The base tint lets the Windows backdrop show through when native Acrylic/Mica is active.
+        let inert_base = ViewFrame::inert(self.active_overlay.is_some(), base_shell);
+        let mut root_layers: Vec<Element<'_, Message>> =
+            vec![ambient_backdrop(glass_ctx), inert_base.into()];
+        if self.hud_mounted() && (notice_pill.is_some() || toast_pill.is_some()) {
+            // Keep each pill in its own slot when the other appears or expires.
+            root_layers.push(
+                column![
+                    Space::new().height(Length::Fill),
+                    notice_pill.unwrap_or_else(|| Space::new().into()),
+                    toast_pill.unwrap_or_else(|| Space::new().into()),
                 ]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into(),
-            )
-        } else {
-            self.toast.as_ref().map(|toast| {
-                column![
-                    Space::new().height(Length::Fill),
-                    dynamic_island_hud(
-                        toast.level,
-                        toast.message.as_str(),
-                        self.header_ids.hud_dismiss.clone(),
-                        Message::DismissToast,
-                        self.toast_alpha(),
-                    ),
-                ]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-            })
-        };
-
-        let inert_base = ViewFrame::inert(self.active_overlay.is_some(), base_shell);
-        let mut root_layers: Vec<Element<'_, Message>> = vec![inert_base.into()];
-        if let Some(hud) = hud_layer
-            && self.active_overlay.is_none()
-        {
-            root_layers.push(hud);
+            );
         }
 
         if let Some(active_overlay) = self.active_overlay {
             let overlay_card: Option<Element<'_, Message>> = match active_overlay {
                 ActiveOverlay::CompactMenu => {
-                    let settings_active = self.route == Route::Settings;
-                    Some(
-                        container(
-                            column![
-                                row![
-                                    text("Menu")
-                                        .size(16)
-                                        .font(FONT_SEMIBOLD)
-                                        .color(palette::TEXT_PRIMARY)
-                                        .width(Length::Fill),
-                                    focusable_button(
-                                        self.header_ids.compact_menu_close.clone(),
-                                        button(text("Close").size(12))
-                                            .padding([6, 12])
-                                            .style(pill_button_style(false)),
-                                        Some(Message::DismissOverlay),
-                                    ),
-                                ]
-                                .spacing(12)
-                                .align_y(Alignment::Center),
-                                focusable_button(
-                                    self.header_ids.compact_menu_settings.clone(),
-                                    button(text("Settings").size(14).font(if settings_active {
-                                        FONT_SEMIBOLD
-                                    } else {
-                                        FONT_REGULAR
-                                    }))
-                                    .padding([8, 16])
-                                    .width(Length::Fill)
-                                    .style(pill_button_style(settings_active)),
-                                    Some(Message::Navigate(Route::Settings)),
-                                ),
-                                // The compact header has no room for these toolbar controls, so
-                                // the menu keeps them reachable by pointer.
-                                compact_menu_item(
-                                    "compact-menu-spotlight",
-                                    Icon::Search,
-                                    "Spotlight (Ctrl+K)",
-                                    Message::OpenSpotlight,
-                                ),
-                                row![
-                                    compact_menu_item(
-                                        "compact-menu-zoom-out",
-                                        Icon::ZoomOut,
-                                        "Smaller",
-                                        Message::AdjustTileTargetWidth(-24),
-                                    ),
-                                    compact_menu_item(
-                                        "compact-menu-zoom-in",
-                                        Icon::ZoomIn,
-                                        "Larger",
-                                        Message::AdjustTileTargetWidth(24),
-                                    ),
-                                ]
-                                .spacing(8),
-                                compact_menu_item(
-                                    "compact-menu-tile-fit",
-                                    if self.ui_prefs.tile_fit_cover {
-                                        Icon::AspectFill
-                                    } else {
-                                        Icon::AspectFit
-                                    },
-                                    if self.ui_prefs.tile_fit_cover {
-                                        "Tiles: Fill"
-                                    } else {
-                                        "Tiles: Fit"
-                                    },
-                                    Message::ToggleTileFitMode,
-                                ),
-                                compact_menu_item(
-                                    "compact-menu-shortcuts",
-                                    Icon::Keyboard,
-                                    "Keyboard Shortcuts (?)",
-                                    Message::OpenShortcutHelp,
+                    let title = row![
+                        text("View options")
+                            .size(16)
+                            .font(FONT_SEMIBOLD)
+                            .width(Length::Fill),
+                        toolbar_icon_button(
+                            self.header_ids.compact_menu_close.clone(),
+                            Icon::Close,
+                            "Close View options",
+                            false,
+                            Some(Message::DismissOverlay),
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+                    let mut controls = column![title].spacing(10);
+                    if !self.layout.sidebar_visible && self.layout.show_settings_in_menu() {
+                        controls = controls.push(sidebar_nav_item(
+                            self.header_ids.compact_menu_settings.clone(),
+                            Icon::Gear,
+                            "Settings",
+                            None,
+                            self.route == Route::Settings,
+                            Message::Navigate(Route::Settings),
+                        ));
+                    }
+                    if active_gallery.is_some() {
+                        controls = controls.push(
+                            row![
+                                text("Tile size").size(13).width(Length::Fill),
+                                zoom_slider_pill(
+                                    self.ui_prefs.tile_target_width_px,
+                                    Message::SetTileTargetWidth
                                 ),
                             ]
-                            .spacing(12),
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        );
+                        controls = controls.push(
+                            row![
+                                text("Thumbnail framing").size(13).width(Length::Fill),
+                                crate::widgets::apple_chrome::thumbnail_framing_control(
+                                    self.ui_prefs.tile_fit_cover,
+                                    Id::new("view-option-fill"),
+                                    self.header_ids.tile_fit_toggle.clone(),
+                                    Message::SetTileFitMode,
+                                ),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        );
+                        if self.layout.can_dock_inspector() {
+                            controls = controls.push(
+                                row![
+                                    text("Inspector").size(13).width(Length::Fill),
+                                    segmented_control(
+                                        vec![
+                                            SegmentedItem {
+                                                id: self.header_ids.inspector_toggle.clone(),
+                                                label: "On",
+                                                icon: None,
+                                                active: self.ui_prefs.inspector_open,
+                                                message: Message::SetInspectorVisible(true)
+                                            },
+                                            SegmentedItem {
+                                                id: Id::new("view-option-inspector-off"),
+                                                label: "Off",
+                                                icon: None,
+                                                active: !self.ui_prefs.inspector_open,
+                                                message: Message::SetInspectorVisible(false)
+                                            },
+                                        ],
+                                        true
+                                    ),
+                                ]
+                                .spacing(10)
+                                .align_y(Alignment::Center),
+                            );
+                        }
+                    }
+                    if !self.layout.sidebar_visible {
+                        controls = controls.push(sidebar_nav_item(
+                            self.header_ids.wallhaven_hub_button.clone(),
+                            Icon::Globe,
+                            "On wallhaven.cc",
+                            None,
+                            false,
+                            Message::ToggleWallhavenHub,
+                        ));
+                    }
+                    controls = controls.push(focusable_button_with_radius(
+                        self.header_ids.shortcut_help_button.clone(),
+                        button(
+                            row![
+                                text("Keyboard shortcuts").size(13).width(Length::Fill),
+                                text("?").size(12).font(FONT_SEMIBOLD),
+                            ]
+                            .align_y(Alignment::Center),
                         )
-                        .padding(16)
-                        .width(Length::Fixed(240.0))
-                        .style(floating_sheet_style())
-                        .into(),
-                    )
+                        .padding([7, 0])
+                        .width(Length::Fill)
+                        .style(crate::theme::sidebar_item_style(false)),
+                        Some(Message::OpenShortcutHelp),
+                        8.0,
+                    ));
+                    Some(sheet_card(controls, 14, 350.0))
                 }
                 ActiveOverlay::SearchFilters => self.search_filters_draft.as_ref().map(|draft| {
                     views::search::filters_overlay(views::search::SearchFiltersOverlayState {
                         draft,
+                        terms: SearchTerms::raw(self.search_query_input.as_str()),
                         applied_filters: self.search.controller.filters(),
                         selectable_purity: selectable,
                         input_ids: &self.search_input_ids,
@@ -6737,8 +7464,8 @@ impl WalloraApp {
                     let mut quick_actions = vec![
                         (
                             Id::new("spotlight-go-browse"),
-                            Icon::Sparkles,
-                            "Browse Feeds",
+                            Icon::Artwork,
+                            Route::Home.label(),
                             "Latest · Toplist · Random",
                             Message::Navigate(Route::Home),
                         ),
@@ -6780,6 +7507,7 @@ impl WalloraApp {
                 ActiveOverlay::ShortcutHelp => Some(shortcut_help_overlay(
                     self.shortcut_help_close_id.clone(),
                     Message::DismissOverlay,
+                    compact_width,
                 )),
                 ActiveOverlay::WallhavenHub => {
                     let hot_handoff = UnsupportedFeature::HotSorting.hand_off();
@@ -6793,7 +7521,7 @@ impl WalloraApp {
                                 .width(Length::Fill),
                             focusable_button_with_radius(
                                 self.wallhaven_hub_close_id.clone(),
-                                button(text("Close").size(12).font(FONT_MEDIUM))
+                                button(text("Close").size(12).font(FONT_SEMIBOLD))
                                     .padding([5, 12])
                                     .style(secondary_button_style()),
                                 Some(Message::DismissOverlay),
@@ -6820,51 +7548,79 @@ impl WalloraApp {
                             Message::OpenSiteGap(action),
                         ));
                     }
-                    Some(
-                        scrollable(
-                            container(cards)
-                                .padding(20)
-                                .width(Length::Fill)
-                                .max_width(580.0)
-                                .style(floating_sheet_style()),
-                        )
-                        .style(crate::theme::slim_scrollable_style())
-                        .into(),
-                    )
+                    Some(sheet_card(cards, 20, 580.0))
                 }
             };
 
             if let Some(card) = overlay_card {
-                let scrim = mouse_area(
-                    container(Space::new().width(Length::Fill).height(Length::Fill))
+                // Every sheet is one floating glass panel; the card inside paints nothing.
+                let card: Element<'_, Message> = glass_panel(card, glass_ctx)
+                    .radius(glass::RADIUS_SHEET)
+                    .large(true)
+                    .shadows(glass::SHADOW_SHEET)
+                    .tint(glass::SHEET_TINT, glass::SHEET_TINT_STRENGTH)
+                    .min_body_alpha(glass::SHEET_BODY_ALPHA)
+                    .backdrop_blur(glass::BLUR_RADIUS)
+                    .into();
+                // Grow from the control that opened it: the View menu from the trailing toolbar
+                // corner, every other sheet from the top centre.
+                let reduced = self.effective_reduce_motion();
+                let card: Element<'_, Message> = if active_overlay == ActiveOverlay::CompactMenu {
+                    Reveal::grow(card, (1.0, 0.0), 0.94, -6.0, motion::SHORT, reduced).into()
+                } else {
+                    Reveal::grow(card, (0.5, 0.0), 0.96, 10.0, motion::MEDIUM, reduced).into()
+                };
+                if active_overlay == ActiveOverlay::CompactMenu {
+                    // View is the trailing toolbar control in both headers. Align the panel's
+                    // right edge with the trigger and leave the gallery undimmed for live changes.
+                    let gutter = if self.layout.sidebar_visible {
+                        glass::FLOAT_INSET
+                    } else {
+                        self.layout.horizontal_gutter
+                    };
+                    root_layers.push(
+                        mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                            .on_press(Message::DismissOverlay)
+                            .into(),
+                    );
+                    root_layers.push(
+                        container(iced::widget::opaque(card))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .padding(iced::Padding {
+                                top: self.layout.header_height,
+                                right: gutter,
+                                left: gutter,
+                                bottom: self.layout.vertical_gutter,
+                            })
+                            .align_x(Alignment::End)
+                            .align_y(Alignment::Start)
+                            .into(),
+                    );
+                } else {
+                    let scrim = mouse_area(crate::widgets::motion::modal_scrim(
+                        glass::SCRIM_ALPHA,
+                        self.effective_reduce_motion() || self.system_high_contrast,
+                    ))
+                    .on_press(Message::DismissOverlay);
+
+                    let modal_layer = container(iced::widget::opaque(card))
                         .width(Length::Fill)
                         .height(Length::Fill)
-                        .style(|_theme| container::Style {
-                            background: Some(Background::Color(Color::from_rgba(
-                                0.0, 0.0, 0.0, 0.60,
-                            ))),
-                            ..Default::default()
-                        }),
-                )
-                .on_press(Message::DismissOverlay);
+                        .padding([
+                            self.layout.vertical_gutter as u16,
+                            self.layout.horizontal_gutter as u16,
+                        ])
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill);
 
-                let modal_layer = container(iced::widget::opaque(card))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .padding([
-                        self.layout.vertical_gutter as u16,
-                        self.layout.horizontal_gutter as u16,
-                    ])
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill);
-
-                root_layers.push(scrim.into());
-                root_layers.push(modal_layer.into());
+                    root_layers.push(scrim.into());
+                    root_layers.push(modal_layer.into());
+                }
             }
         }
 
-        if self.ui_prefs.macos_traffic_lights && !self.window_maximized && self.window_id.is_some()
-        {
+        if !self.window_maximized && self.window_id.is_some() {
             root_layers.push(window_resize_handles(Message::WindowDragResize));
         }
         iced::widget::Stack::with_children(root_layers)
@@ -6889,7 +7645,7 @@ mod tests {
     use wallora_core::services::{
         AccountRefreshPayload, CollectionItemsResponse, CollectionListResponse,
         CollectionListStatus, CollectionSource, CollectionUnsupportedAction,
-        DetailUnsupportedAction, DownloadOutcome, OwnItemsBlockedReason, PageResponse, SignInProbe,
+        DetailUnsupportedAction, OwnItemsBlockedReason, PageResponse, SignInProbe,
         TagMetadataResponse, UnsupportedFeature,
     };
 
@@ -6912,6 +7668,7 @@ mod tests {
     }
 
     fn test_app(paths: &TestPaths) -> WalloraApp {
+        crate::design_fonts::register_for_headless_tests();
         let storage = Arc::new(SqliteStore::open(&paths.0.db_path()).expect("file-backed sqlite"));
         let creds = Arc::new(InMemoryCredentialStore::new());
         let session = SessionManager::restore(storage, creds.clone());
@@ -6920,6 +7677,8 @@ mod tests {
         // Pin the OS motion preference so tests do not depend on the host
         // (CI runners report client-area animations as disabled).
         app.system_reduced_motion = false;
+        app.system_transparency = true;
+        app.system_high_contrast = false;
         app
     }
 
@@ -6938,6 +7697,8 @@ mod tests {
         let (mut app, _) = WalloraApp::from_runtime(paths.0.clone(), session, client, Some(cache));
         // Pin the OS motion preference so tests do not depend on the host.
         app.system_reduced_motion = false;
+        app.system_transparency = true;
+        app.system_high_contrast = false;
         app
     }
 
@@ -6991,7 +7752,8 @@ mod tests {
                 .message
                 .contains("Sign-in is unavailable")
         );
-        assert_eq!(app.update(Message::SubmitSignIn).units(), 0);
+        // Only the notice expiry timer: no sign-in work starts.
+        assert_eq!(app.update(Message::SubmitSignIn).units(), 1);
         assert!(app.sign_in_in_flight.is_none());
         drop(app);
         host.shutdown();
@@ -7133,6 +7895,33 @@ mod tests {
         assert_eq!(app.session.scope(), scope);
         assert!(app.refresh_in_flight.is_none());
         assert!(app.session.own_collections().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sign_in_failure_is_inline_on_account_and_a_notice_elsewhere() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let _ = app.update(Message::Navigate(Route::Account));
+
+        let (op_id, _) = start_sign_in(&mut app);
+        let error_message = SignInError::InvalidApiKey.to_string();
+        let _ = app.update(Message::SignInProbeFinished {
+            op_id,
+            result: Err(SignInError::InvalidApiKey),
+        });
+        assert_eq!(app.sign_in_error.as_deref(), Some(error_message.as_str()));
+        assert!(app.session.notice().is_none());
+
+        let _ = app.update(Message::UsernameChanged("fixture".into()));
+        assert!(app.sign_in_error.is_none());
+        let (op_id, _) = start_sign_in(&mut app);
+        let _ = app.update(Message::Navigate(Route::Home));
+        let _ = app.update(Message::SignInProbeFinished {
+            op_id,
+            result: Err(SignInError::InvalidApiKey),
+        });
+        assert!(app.sign_in_error.is_none());
+        assert_eq!(app.session.notice().unwrap().message, error_message);
     }
 
     #[test]
@@ -7385,11 +8174,13 @@ mod tests {
                 .contains("Another Wallora window is using the image cache")
         );
         assert_eq!(app.session.notice().unwrap().level, NoticeLevel::Warning);
-        assert_eq!(app.update(Message::Navigate(Route::Settings)).units(), 0);
+        // The only task is the one-shot expiry timer armed for the new notice.
+        assert_eq!(app.update(Message::Navigate(Route::Settings)).units(), 1);
         let _ = app.view();
 
         let _ = app.update(Message::CacheCapInputChanged("2.5".into()));
-        assert_eq!(app.update(Message::ApplyCacheCap).units(), 0);
+        // The cap saves in place; the only task is the expiry timer for the new info notice.
+        assert_eq!(app.update(Message::ApplyCacheCap).units(), 1);
         assert_eq!(
             app.session.local_preferences().cache_cap_bytes,
             2_500_000_000
@@ -7757,7 +8548,7 @@ mod tests {
         assert_eq!(q.sorting, Some(Sorting::Toplist));
         assert_eq!(q.order, Some(SortOrder::Asc));
         assert_eq!(q.top_range, Some(TopRange::ThreeDays));
-        assert_eq!(q.atleast, Some(Dimensions::new(1920, 1080)));
+        assert_eq!(q.atleast, None);
         assert_eq!(
             q.resolutions,
             vec![Dimensions::new(2560, 1440), Dimensions::new(3840, 2160)]
@@ -7942,7 +8733,7 @@ mod tests {
         assert!(app.search_query_input.is_empty());
         assert_eq!(app.search.page_in_flight.as_ref().unwrap().page, 1);
 
-        // Mid-session 401 revocation on DiscoveryPageLoaded clears textures and transitions to Guest.
+        // Removing the local key mid-session clears the account's textures and reloads as Guest.
         let _ = deliver_page(
             &mut app,
             GalleryKind::Search,
@@ -7961,7 +8752,7 @@ mod tests {
             &mut app,
             GalleryKind::Search,
             2,
-            Err(ProviderError::Unauthorized),
+            Err(ProviderError::MissingCredential),
         );
         assert_eq!(app.session.scope().kind, SessionKind::Guest);
         assert!(app.search.thumbnails.is_empty());
@@ -7970,6 +8761,7 @@ mod tests {
             app.search.page_in_flight.as_ref().map(|p| &p.scope.kind),
             Some(&SessionKind::Guest)
         );
+        assert_eq!(app.search.controller.filters().purity, PurityMask::SFW_ONLY);
 
         // Sign-in from Guest and Sign-out both clear textures and reset active route.
         let _ = deliver_page(
@@ -9832,7 +10624,8 @@ mod tests {
         assert_eq!(
             app.update(Message::DetailSelectUploader("../bad".to_string()))
                 .units(),
-            0
+            1,
+            "only the notice expiry timer"
         );
         assert_eq!(app.route, Route::Detail(WallpaperId::new("h2")));
         assert!(app.session.notice().is_some());
@@ -10426,10 +11219,10 @@ mod tests {
         let focus_count = run_app_op(&app, &mut tree, &renderer, bounds_1280, focusable::count())
             .map(|c| c.total)
             .unwrap_or(0);
-        // Caption (3) + sidebar (6) + top toolbar (6) + Browse toolbar (4)
-        // + 1 gallery stop + Load more (page 1 of 2) + Show links (1) = 22.
+        // Traffic lights (3) + rail (7) + top toolbar (2) + feed tools (5) + gallery (1) +
+        // Load more (1).
         assert_eq!(
-            focus_count, 22,
+            focus_count, 19,
             "unexpected focus stop count: {focus_count}"
         );
 
@@ -10639,7 +11432,8 @@ mod tests {
             let layout = Layout::new(&node);
             let card = layout
                 .children()
-                .nth(2)
+                // Root layers: ambient backdrop, shell, scrim, then the modal card.
+                .nth(3)
                 .unwrap()
                 .children()
                 .next()
@@ -10814,9 +11608,18 @@ mod tests {
                 .expect("tiny-skia")
         }
 
+        fn theme_fixture_art(r: u8, g: u8, b: u8) -> Vec<u8> {
+            // Realistic image dimensions and flat synthetic colors; no network or user images.
+            let mut rgba = Vec::with_capacity(160 * 100 * 4);
+            for _ in 0..160 * 100 {
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+            rgba
+        }
+
         fn solid_thumb(r: u8, g: u8, b: u8) -> LoadedThumbnail {
             LoadedThumbnail {
-                handle: iced_image::Handle::from_rgba(1, 1, vec![r, g, b, 255]),
+                handle: iced_image::Handle::from_rgba(160, 100, theme_fixture_art(r, g, b)),
                 stale: false,
                 source: ImageSource::Network,
             }
@@ -10889,7 +11692,9 @@ mod tests {
                 &tree,
                 renderer,
                 &app.theme(),
-                &RendererStyle::default(),
+                &RendererStyle {
+                    text_color: app.style(&app.theme()).text_color,
+                },
                 Layout::new(&node),
                 mouse::Cursor::Unavailable,
                 &Rectangle::with_size(size),
@@ -10911,12 +11716,14 @@ mod tests {
         let compact = Size::new(720.0, 370.0);
         let _ = app.update(Message::WindowResized(compact));
         let _ = app.ensure_route_loaded(Route::Home);
-        let _ = deliver_page(
-            &mut app,
-            GalleryKind::Home,
-            1,
-            Ok(sample_page(&["sfwl", "sfwd", "sfwa"], 1, 1, None)),
-        );
+        let mut photos = sample_page(&["sfwl", "sfwd", "sfwa"], 1, 1, None);
+        photos.data[0].dimension_x = 1080;
+        photos.data[0].dimension_y = 1920;
+        photos.data[0].resolution = "1080x1920".into();
+        photos.data[1].dimension_x = 3840;
+        photos.data[1].dimension_y = 1080;
+        photos.data[1].resolution = "3840x1080".into();
+        let _ = deliver_page(&mut app, GalleryKind::Home, 1, Ok(photos));
         let _ = deliver_thumb(
             &mut app,
             GalleryKind::Home,
@@ -10951,6 +11758,42 @@ mod tests {
                 app.header_ids.settings.clone(),
             ],
         );
+        if let Some(folder) = std::env::var_os("WALLORA_CAPTURE_DESIGN") {
+            let folder = PathBuf::from(folder);
+            let capture = |name: &str, size: Size, pixels: &[u8]| {
+                image::save_buffer(
+                    folder.join(name),
+                    pixels,
+                    size.width as u32,
+                    size.height as u32,
+                    image::ColorType::Rgba8,
+                )
+                .expect("save synthetic design fixture PNG");
+            };
+            capture("browse-compact.png", compact, &home_pixels);
+            let wide = Size::new(1160.0, 760.0);
+            let _ = app.update(Message::WindowResized(wide));
+            let (_, browse) = measure_and_render(&app, &mut renderer, wide, None, &[]);
+            capture("browse-wide.png", wide, &browse);
+            let _ = app.update(Message::ToggleCompactMenu);
+            let (_, view_options) = measure_and_render(&app, &mut renderer, wide, None, &[]);
+            capture("view-options-wide.png", wide, &view_options);
+            let _ = app.update(Message::DismissOverlay);
+            let _ = app.update(Message::Navigate(Route::Search));
+            let (_, search) = measure_and_render(&app, &mut renderer, wide, None, &[]);
+            capture("search-wide.png", wide, &search);
+            let _ = app.update(Message::Navigate(Route::Settings));
+            for (name, size) in [
+                ("settings-wide.png", Size::new(1320.0, 840.0)),
+                ("settings-compact.png", compact),
+            ] {
+                let _ = app.update(Message::WindowResized(size));
+                let (_, settings) = measure_and_render(&app, &mut renderer, size, None, &[]);
+                capture(name, size, &settings);
+            }
+            let _ = app.update(Message::Navigate(Route::Home));
+            let _ = app.update(Message::WindowResized(compact));
+        }
         let gallery_rect = home_bounds[0].expect("gallery bounds");
         for (idx, label) in [
             (1, "Browse"),
@@ -10989,6 +11832,26 @@ mod tests {
         assert!(
             has_selected_tile_border,
             "expected #F5F5F7 selected-tile border in screenshot"
+        );
+        let art_span = |color: [u8; 4]| {
+            home_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter_map(|(index, pixel)| {
+                    (*pixel == color).then_some(index % compact.width as usize)
+                })
+                .fold((usize::MAX, 0), |(left, right), x| {
+                    (left.min(x), right.max(x))
+                })
+        };
+        let portrait = art_span([240, 240, 236, 255]);
+        let landscape = art_span([224, 144, 32, 255]);
+        assert!(portrait.1 > portrait.0 && landscape.1 > landscape.0);
+        assert!(
+            portrait.0.abs_diff(landscape.0) <= 5 && portrait.1.abs_diff(landscape.1) <= 5,
+            "first column aligns across rows with different source ratios: {portrait:?} vs {landscape:?}"
         );
 
         // Scenario: Compact 720x370 Detail view keeps Back & primary "Save original" visible above fold
@@ -11029,14 +11892,12 @@ mod tests {
                     && save_rect.x + save_rect.width <= compact.width,
                 "Save original clipped/hidden below fold at 720x370 ({kind:?}): {save_rect:?}"
             );
-            let has_primary_cta = detail_pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|px| px[0] >= 240 && px[1] >= 110 && px[1] <= 135 && px[2] <= 38);
+            let has_primary_cta = detail_pixels.as_chunks::<4>().0.iter().any(|px| {
+                px[0] <= 15 && (100..=125).contains(&px[1]) && (208..=240).contains(&px[2])
+            });
             assert!(
                 has_primary_cta,
-                "expected #FF7A1A Save original primary CTA in Detail screenshot ({kind:?})"
+                "expected Claws-style blue Save original primary CTA in Detail screenshot ({kind:?})"
             );
         }
     }
@@ -11194,7 +12055,7 @@ mod tests {
         assert!(app.search_filters_draft.is_none());
         let q = app.search.controller.query_for_page(1);
         assert_eq!(q.q.as_deref(), Some("forest"));
-        assert_eq!(q.atleast, Some(Dimensions::new(1920, 1080)));
+        assert_eq!(q.atleast, None);
         assert_eq!(q.resolutions, vec![Dimensions::new(2560, 1440)]);
         assert_eq!(q.ratios, vec![AspectRatio::new("16x9")]);
         assert_eq!(q.colors.as_deref(), Some("3366aa"));
@@ -11231,12 +12092,26 @@ mod tests {
                 > 0
         );
         assert_eq!(app.search.controller.generation(), gen_inline + 1);
+        let _ = app.update(Message::SearchSelectSorting(Sorting::Relevance));
+        assert_eq!(app.search.controller.generation(), gen_inline + 1);
+        assert_eq!(
+            app.search.controller.effective_sorting(),
+            Sorting::DateAdded
+        );
+        let _ = app.update(Message::SearchQueryChanged("forest".into()));
         assert!(
             app.update(Message::SearchSelectSorting(Sorting::Relevance))
                 .units()
                 > 0
         );
-        assert_eq!(app.search.controller.generation(), gen_inline + 2);
+        assert_eq!(
+            app.search.controller.effective_sorting(),
+            Sorting::Relevance
+        );
+        assert_eq!(
+            app.search.controller.query_for_page(1).q.as_deref(),
+            Some("forest")
+        );
     }
 
     #[test]
@@ -11407,6 +12282,13 @@ mod tests {
                 let expected_rev: Vec<Id> = forward.iter().rev().cloned().collect();
                 assert_eq!(backward, expected_rev, "Shift+Tab must mirror forward Tab");
             }
+            // The traffic lights are always the first three stops (close, minimize, maximize);
+            // the page-specific assertions below only describe what follows them.
+            let caption = ["window-close", "window-minimize", "window-maximize"];
+            let lead: Vec<Id> = caption.iter().map(|name| Id::new(name)).collect();
+            if forward.len() >= lead.len() && forward[..lead.len()] == lead[..] {
+                forward.drain(..lead.len());
+            }
             forward
         }
 
@@ -11428,21 +12310,15 @@ mod tests {
         assert_eq!(
             search_order,
             vec![
-                Id::new("window-close"),
-                Id::new("window-minimize"),
-                Id::new("window-maximize"),
+                app.header_ids.sidebar_toggle.clone(),
+                app.header_ids.spotlight_button.clone(),
+                app.header_ids.compact_menu_button.clone(),
                 app.header_ids.home.clone(),
                 app.header_ids.search.clone(),
                 app.header_ids.collections.clone(),
                 app.header_ids.wallhaven_hub_button.clone(),
                 app.header_ids.account.clone(),
                 app.header_ids.settings.clone(),
-                app.header_ids.sidebar_toggle.clone(),
-                app.header_ids.spotlight_button.clone(),
-                Id::new("gallery-zoom-slider"),
-                app.header_ids.tile_fit_toggle.clone(),
-                app.header_ids.shortcut_help_button.clone(),
-                app.header_ids.inspector_toggle.clone(),
                 app.search_input_ids.query.clone(),
                 app.search_button_id.clone(),
                 app.search_clear_button_id.clone(),
@@ -11535,6 +12411,20 @@ mod tests {
         assert_eq!(*app.search.controller.status(), DiscoveryStatus::Empty);
         let empty_order = collect_tab_order(&app, &renderer, wide);
         assert!(empty_order.contains(&Id::from("gallery-Search-empty-refresh")));
+        assert!(
+            !empty_order.contains(&app.search_clear_filters_focus_id),
+            "default filters have nothing to clear"
+        );
+        let _ = app.update(Message::SearchToggleCategory(Category::Anime));
+        let _ = app.update(Message::SearchSubmit);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Search,
+            1,
+            Ok(sample_page(&[], 1, 1, None)),
+        );
+        assert_eq!(*app.search.controller.status(), DiscoveryStatus::Empty);
+        let empty_order = collect_tab_order(&app, &renderer, wide);
         assert!(empty_order.contains(&app.search_clear_filters_focus_id));
 
         let _ = app.update(Message::DetailMoreLikeThis(WallpaperId::new("sim9")));
@@ -11779,7 +12669,8 @@ mod tests {
             .iter()
             .position(|id| id == &target)
             .expect("cache action is in the compact tab order");
-        for _ in 0..=count {
+        // The traffic lights are the first three stops and are not in the order above.
+        for _ in 0..=count + 3 {
             step_tab(&app, &mut settings_tree, &renderer, compact, false);
         }
         assert_eq!(
@@ -11967,9 +12858,9 @@ mod tests {
             }
         }
 
-        // Narrow overflow width (< HEADER_SETTINGS_INLINE_MIN_WIDTH) moves Settings behind Menu
-        // while keeping Browse, Search, Collections, and Account visible.
-        let narrow = Size::new(520.0, 400.0);
+        // Check the longest signed-in caption and compact controls at the minimum logical
+        // viewport, with the traffic lights consuming space too.
+        let narrow = Size::new(480.0, 247.0);
         let _ = app.update(Message::WindowResized(narrow));
         assert!(app.layout.show_settings_in_menu());
         for (label, id) in [
@@ -11977,7 +12868,8 @@ mod tests {
             ("Search", app.header_ids.search.clone()),
             ("Collections", app.header_ids.collections.clone()),
             ("Account", app.header_ids.account.clone()),
-            ("Menu", app.header_ids.compact_menu_button.clone()),
+            ("Quick search", app.header_ids.spotlight_button.clone()),
+            ("View", app.header_ids.compact_menu_button.clone()),
         ] {
             let rect = measure_id(&app, narrow, id)
                 .unwrap_or_else(|| panic!("{label} missing in narrow header"));
@@ -11987,8 +12879,14 @@ mod tests {
             );
         }
         assert!(measure_id(&app, narrow, app.header_ids.settings.clone()).is_none());
+        let trigger = measure_id(&app, narrow, app.header_ids.compact_menu_button.clone()).unwrap();
 
         let _ = app.update(Message::ToggleCompactMenu);
+        let close = measure_id(&app, narrow, app.header_ids.compact_menu_close.clone()).unwrap();
+        assert!(
+            close.y >= app.layout.header_height
+                && close.x + close.width <= trigger.x + trigger.width
+        );
         assert_eq!(app.active_overlay, Some(ActiveOverlay::CompactMenu));
         assert!(measure_id(&app, narrow, app.header_ids.compact_menu_settings.clone()).is_some());
         let _ = app.update(Message::EscapePressed { captured: false });
@@ -12128,28 +13026,34 @@ mod tests {
                 assert!(
                     bounds.x >= 5.0 && bounds.y >= 5.0 && bounds.x + bounds.width <= width - 5.0
                 );
-                // Contiguous 20 px-wide targets (one dot pitch) with full caption height.
+                // Contiguous full-pitch targets with full caption height.
                 assert!(
                     bounds.width >= crate::widgets::apple_chrome::TRAFFIC_DOT_PITCH
                         && bounds.height >= CAPTION_TARGET_SIZE,
                     "{bounds:?}"
                 );
-                // macOS geometry in every placement: first dot's left edge 20 px from the
-                // window edge, then a 20 px centre pitch.
+                // Native geometry in every placement: discs are centred in their bar and the
+                // first disc's left edge sits at the native inset for that bar height, then a
+                // 23 px centre pitch.
                 let slot = match name {
                     "window-close" => 0.0,
                     "window-minimize" => 1.0,
                     _ => 2.0,
                 };
+                let bar_height = 2.0 * (bounds.y + bounds.height / 2.0);
+                let bar = [40.0, 42.0, 45.0, 49.0, UNIFIED_TITLEBAR_HEIGHT]
+                    .into_iter()
+                    .find(|bar| (bar_height - bar).abs() < 1.0)
+                    .unwrap_or_else(|| panic!("unexpected bar height {bar_height}: {bounds:?}"));
                 let dot_left = bounds.x
                     + (bounds.width - crate::widgets::apple_chrome::TRAFFIC_DOT_SIZE) / 2.0;
                 assert!(
                     (dot_left
-                        - (crate::widgets::apple_chrome::TRAFFIC_LEADING_INSET
+                        - (crate::widgets::apple_chrome::traffic_leading_inset(bar)
                             + slot * crate::widgets::apple_chrome::TRAFFIC_DOT_PITCH))
                         .abs()
                         < 0.5,
-                    "{name} at width {width}: {bounds:?}"
+                    "{name} at width {width}: {bounds:?} bar {bar}"
                 );
 
                 let key = Key::Named(Named::Enter);
@@ -12450,10 +13354,8 @@ mod tests {
         use iced::advanced::widget::operation::focusable;
 
         let trigger = app.header_ids.spotlight_button.clone();
-        for (width, return_focus) in [
-            (1080.0, trigger.clone()),
-            (1000.0, app.header_ids.search.clone()),
-        ] {
+        for width in [1080.0, 1000.0] {
+            let return_focus = trigger.clone();
             let tag = Id::new("inspector-tag-42");
             let mut ui = ResizeHarness::new(&app, Some(Id::new("inspector-scroll")), tag.clone());
             ui.set_state(&app, 100.0);
@@ -12772,7 +13674,11 @@ mod tests {
         }
 
         let _ = app.update(Message::Navigate(Route::Settings));
-        let mut ui = ResizeHarness::new(&app, None, Id::new("settings-apply-cache-cap"));
+        let mut ui = ResizeHarness::new(
+            &app,
+            Some(Id::new(views::settings::SCROLL_ID)),
+            Id::new("settings-apply-cache-cap"),
+        );
         ui.set_state(&app, 200.0);
         ui.assert_state(&app, 200.0);
         for size in [compact, wide] {
@@ -12923,13 +13829,46 @@ mod tests {
         let (captured, messages) = send(wheel(iced::mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 }));
         assert!(captured);
         assert!(
-            matches!(messages.as_slice(), [Message::GalleryScrolled { offset_y, .. }] if *offset_y > 0.0)
+            !messages
+                .iter()
+                .any(|m| matches!(m, Message::GalleryScrolled { .. })),
+            "the notch only starts a glide: {messages:?}"
+        );
+        // A frame past the glide's end lands the page on the notch's target.
+        let (_, messages) = send(Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now() + Duration::from_secs(1),
+        )));
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::GalleryScrolled { offset_y, .. } if *offset_y > 0.0)),
+            "{messages:?}"
         );
     }
 
     /// Drives `events` through Iced's real runtime dispatch (overlays included), returning the
     /// emitted messages. Unlike calling the root widget directly, this matches what the windowed
     /// app does, so overlay-captured cursors are caught.
+    /// A mouse-wheel line notch glides over a short time, so tests deliver a frame after it that
+    /// is past the glide's end and the page lands where the notch aimed.
+    fn glide_settle_frame(events: &[iced::Event]) -> Option<iced::Event> {
+        events
+            .iter()
+            .any(|event| {
+                matches!(
+                    event,
+                    iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                        delta: iced::mouse::ScrollDelta::Lines { .. }
+                    })
+                )
+            })
+            .then(|| {
+                iced::Event::Window(iced::window::Event::RedrawRequested(
+                    iced::time::Instant::now() + Duration::from_secs(1),
+                ))
+            })
+    }
+
     fn runtime_dispatch(
         app: &WalloraApp,
         size: Size,
@@ -12971,7 +13910,524 @@ mod tests {
             &mut iced::advanced::clipboard::Null,
             &mut messages,
         );
+        if let Some(frame) = glide_settle_frame(events) {
+            let _ = ui.update(
+                &[frame],
+                cursor,
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+        }
         messages
+    }
+
+    /// Drives one real `UserInterface` lifecycle across many events: the widget `Cache` (scroll
+    /// offsets, hover and modifier state) survives between steps and every emitted message is
+    /// applied to the app before the next rebuild, like the windowed runtime does.
+    struct PersistentUi {
+        renderer: iced::Renderer,
+        cache: Option<iced_runtime::user_interface::Cache>,
+        size: Size,
+    }
+
+    impl PersistentUi {
+        fn new(size: Size) -> Self {
+            use iced::advanced::renderer::Headless;
+            use iced::{Font, Pixels};
+            let renderer = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(<iced::Renderer as Headless>::new(
+                    Font::default(),
+                    Pixels(16.0),
+                    Some("tiny-skia"),
+                ))
+                .unwrap();
+            Self {
+                renderer,
+                cache: Some(iced_runtime::user_interface::Cache::default()),
+                size,
+            }
+        }
+
+        /// Sends `events` with the pointer at `point`, then applies every message to `app`.
+        fn step(
+            &mut self,
+            app: &mut WalloraApp,
+            point: iced::Point,
+            events: &[iced::Event],
+        ) -> Vec<Message> {
+            let mut messages = self.step_status(app, point, events).1;
+            // Line notches glide: a frame past the glide's end lands the page on its target.
+            if let Some(frame) = glide_settle_frame(events) {
+                messages.extend(self.step_status(app, point, &[frame]).1);
+            }
+            messages
+        }
+
+        /// Like [`Self::step`], also returning whether each event ended up captured.
+        fn step_status(
+            &mut self,
+            app: &mut WalloraApp,
+            point: iced::Point,
+            events: &[iced::Event],
+        ) -> (Vec<iced::event::Status>, Vec<Message>) {
+            use iced_runtime::user_interface::UserInterface;
+            let cache = self.cache.take().unwrap();
+            let mut ui = UserInterface::build(app.view(), self.size, cache, &mut self.renderer);
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                events,
+                iced::mouse::Cursor::Available(point),
+                &mut self.renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+            self.cache = Some(ui.into_cache());
+            for message in messages.clone() {
+                let _ = app.update(message);
+            }
+            (statuses, messages)
+        }
+    }
+
+    fn wheel_event(delta: iced::mouse::ScrollDelta) -> iced::Event {
+        iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta })
+    }
+
+    /// One notch down in each unit Iced can deliver (Windows reports lines; precision devices
+    /// report pixels).
+    fn wheel_down_deltas() -> [iced::mouse::ScrollDelta; 2] {
+        [
+            iced::mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -40.0 },
+        ]
+    }
+
+    /// Points across the main page area of a 1320x840 window with the Inspector closed: the left
+    /// page gutter, the page header, the grid and the area right of it. The toolbar (y < 52) and
+    /// the sidebar (x < 236) are separate chrome.
+    fn page_probe_points() -> Vec<iced::Point> {
+        let mut points = Vec::new();
+        for y in [60.0, 80.0, 100.0, 140.0, 300.0, 500.0, 800.0, 830.0] {
+            for x in [240.0, 250.0, 260.0, 270.0, 300.0, 700.0, 1290.0, 1310.0] {
+                points.push(iced::Point::new(x, y));
+            }
+        }
+        points
+    }
+
+    const WHEEL_WINDOW: Size = Size::new(1320.0, 840.0);
+
+    fn wheel_test_app(paths: &TestPaths) -> WalloraApp {
+        let mut app = test_app(paths);
+        app.ui_prefs.inspector_open = false;
+        let _ = app.update(Message::WindowResized(WHEEL_WINDOW));
+        app
+    }
+
+    fn wheel_test_page() -> Result<SearchPage, ProviderError> {
+        let ids: Vec<_> = (0..120).map(|i| format!("w{i}")).collect();
+        let refs: Vec<_> = ids.iter().map(String::as_str).collect();
+        Ok(sample_page(&refs, 1, 1, None))
+    }
+
+    /// Loads `kind`'s gallery with 120 wallpapers (thumbnails still loading) and shows its route.
+    fn show_populated_gallery(app: &mut WalloraApp, kind: GalleryKind) {
+        match kind {
+            GalleryKind::Home => {
+                let _ = app.ensure_route_loaded(Route::Home);
+                let _ = deliver_page(app, kind, 1, wheel_test_page());
+            }
+            GalleryKind::Search => {
+                let _ = app.update(Message::Navigate(Route::Search));
+                let _ = deliver_page(app, kind, 1, wheel_test_page());
+            }
+            GalleryKind::Collections => {
+                let _ = app.update(Message::Navigate(Route::Collections));
+                let _ = app.update(Message::CollectionsUsernameChanged("curator".into()));
+                let _ = app.update(Message::CollectionsLoadUser);
+                let _ = deliver_collection_list(
+                    app,
+                    "curator",
+                    Ok(vec![CollectionSummary {
+                        id: 77,
+                        label: "Nature".into(),
+                        views: 5,
+                        public: true,
+                        count: 120,
+                    }]),
+                );
+                let _ = app.update(Message::CollectionsSelectUserCollection(77));
+                let _ = deliver_collection_items(app, 1, wheel_test_page());
+            }
+            GalleryKind::Tag => {
+                let _ = app.open_tag_route(42, Some("mountains".into()));
+                let _ = deliver_tag_page(app, 1, wheel_test_page());
+            }
+            GalleryKind::Uploader => {
+                let _ = app.open_uploader_route("alice");
+                let _ = deliver_uploader_page(app, 1, wheel_test_page());
+            }
+        }
+    }
+
+    /// Asserts that every wheel notch over the page area is consumed (by a scroller or by the page
+    /// wheel relay) and never silently dropped.
+    fn assert_wheel_live_over_page(app: &mut WalloraApp, label: &str) {
+        for delta in wheel_down_deltas() {
+            for point in page_probe_points() {
+                let mut ui = PersistentUi::new(WHEEL_WINDOW);
+                let (statuses, messages) = ui.step_status(app, point, &[wheel_event(delta)]);
+                assert_eq!(
+                    statuses,
+                    vec![iced::event::Status::Captured],
+                    "{label}: wheel {delta:?} at {point:?} was dropped ({messages:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_stays_live_across_every_gallery_page() {
+        for kind in [
+            GalleryKind::Home,
+            GalleryKind::Search,
+            GalleryKind::Collections,
+            GalleryKind::Tag,
+            GalleryKind::Uploader,
+        ] {
+            let paths = TestPaths::new();
+            let mut app = wheel_test_app(&paths);
+            show_populated_gallery(&mut app, kind);
+            assert_wheel_live_over_page(&mut app, &format!("{kind:?}"));
+        }
+    }
+
+    #[test]
+    fn wheel_over_page_gutter_and_header_scrolls_the_grid() {
+        for kind in [GalleryKind::Home, GalleryKind::Search] {
+            let paths = TestPaths::new();
+            let mut app = wheel_test_app(&paths);
+            show_populated_gallery(&mut app, kind);
+            // Left page gutter and page header sit outside the grid scrollable.
+            for point in [
+                iced::Point::new(SIDEBAR_WIDTH + app.layout.horizontal_gutter * 0.5, 400.0),
+                iced::Point::new(
+                    600.0,
+                    app.layout.header_height + app.layout.vertical_gutter * 0.5,
+                ),
+            ] {
+                for delta in wheel_down_deltas() {
+                    let mut ui = PersistentUi::new(WHEEL_WINDOW);
+                    let (_, messages) = ui.step_status(&mut app, point, &[wheel_event(delta)]);
+                    let relayed = messages
+                        .iter()
+                        .find_map(|m| match m {
+                            Message::PageWheel(forwarded) => Some(*forwarded),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{kind:?}: wheel at {point:?} was not relayed: {messages:?}")
+                        });
+                    let task = app.update(Message::PageWheel(relayed));
+                    assert!(task.units() > 0, "{kind:?}: relay must scroll the grid");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_relay_targets_the_scroller_of_every_route() {
+        let paths = TestPaths::new();
+        let mut app = wheel_test_app(&paths);
+        for (route, expected) in [
+            (Route::Home, Some(app.home.scrollable_id.clone())),
+            (Route::Search, Some(app.search.scrollable_id.clone())),
+            (
+                Route::Collections,
+                Some(app.collections.scrollable_id.clone()),
+            ),
+            (Route::Tag(42), Some(app.tag.scrollable_id.clone())),
+            (
+                Route::Uploader("alice".into()),
+                Some(app.uploader.scrollable_id.clone()),
+            ),
+            (
+                Route::Detail(WallpaperId::new("d")),
+                Some(Id::new(views::detail::METADATA_SCROLL_ID)),
+            ),
+            (Route::Settings, Some(Id::new(views::settings::SCROLL_ID))),
+            (Route::Account, Some(Id::new(views::account::SCROLL_ID))),
+        ] {
+            app.route = route.clone();
+            assert_eq!(app.page_scroll_target(), expected, "{route:?}");
+            let down = app.update(Message::PageWheel(iced::mouse::ScrollDelta::Lines {
+                x: 0.0,
+                y: -1.0,
+            }));
+            assert!(down.units() > 0, "{route:?}");
+        }
+        // A zero-distance notch is ignored.
+        let none = app.update(Message::PageWheel(iced::mouse::ScrollDelta::Lines {
+            x: 0.0,
+            y: 0.0,
+        }));
+        assert_eq!(none.units(), 0);
+    }
+
+    #[test]
+    fn wheel_stays_live_on_settings_account_and_detail() {
+        let paths = TestPaths::new();
+        let mut app = wheel_test_app(&paths);
+        let _ = app.update(Message::Navigate(Route::Settings));
+        assert_wheel_live_over_page(&mut app, "Settings");
+        let _ = app.update(Message::Navigate(Route::Account));
+        assert_wheel_live_over_page(&mut app, "Account");
+
+        let wp = sample_detail_wallpaper("dt1", Purity::Sfw);
+        let _ = app.open_detail(wp.id.clone(), Some(wp.clone()), GalleryKind::Home);
+        app.detail.as_mut().unwrap().metadata = DetailMetadataState::Loaded(Box::new(wp));
+        assert_wheel_live_over_page(&mut app, "Detail (wide)");
+        // The wallpaper preview is not a scroller in the wide layout: its notches reach the
+        // metadata column through the relay.
+        let mut ui = PersistentUi::new(WHEEL_WINDOW);
+        let (_, messages) = ui.step_status(
+            &mut app,
+            iced::Point::new(500.0, 400.0),
+            &[wheel_event(iced::mouse::ScrollDelta::Lines {
+                x: 0.0,
+                y: -1.0,
+            })],
+        );
+        assert!(
+            messages.iter().any(|m| matches!(m, Message::PageWheel(_))),
+            "{messages:?}"
+        );
+
+        // Compact layout wraps the whole page in one scroller.
+        let _ = app.update(Message::WindowResized(Size::new(720.0, 560.0)));
+        let mut ui = PersistentUi::new(Size::new(720.0, 560.0));
+        let (statuses, _) = ui.step_status(
+            &mut app,
+            iced::Point::new(300.0, 300.0),
+            &[wheel_event(iced::mouse::ScrollDelta::Lines {
+                x: 0.0,
+                y: -1.0,
+            })],
+        );
+        assert_eq!(statuses, vec![iced::event::Status::Captured]);
+    }
+
+    #[test]
+    fn wheel_over_status_pill_scrolls_the_page_beneath() {
+        let paths = TestPaths::new();
+        let mut app = wheel_test_app(&paths);
+        show_populated_gallery(&mut app, GalleryKind::Home);
+        let _ = app.show_toast(
+            HudLevel::Info,
+            "Account settings and collections refreshed.",
+        );
+        let mut saw_relay = false;
+        // The pill is centred above the bottom edge of the window.
+        for y in (730..=830).step_by(5) {
+            let point = iced::Point::new(WHEEL_WINDOW.width / 2.0, y as f32);
+            for delta in wheel_down_deltas() {
+                let mut ui = PersistentUi::new(WHEEL_WINDOW);
+                let (statuses, messages) = ui.step_status(&mut app, point, &[wheel_event(delta)]);
+                assert_eq!(
+                    statuses,
+                    vec![iced::event::Status::Captured],
+                    "wheel at {point:?} under the toast was dropped ({messages:?})"
+                );
+                saw_relay |= messages.iter().any(|m| matches!(m, Message::PageWheel(_)));
+            }
+        }
+        assert!(saw_relay, "the toast pill must relay wheel notches");
+    }
+
+    /// Geometry of the Home links drawer scrollable (the only id-less scroller of Home).
+    fn home_drawer_bounds(ui: &mut PersistentUi, app: &WalloraApp) -> Option<iced::Rectangle> {
+        use iced::advanced::widget::Operation;
+        use iced::advanced::widget::operation::Scrollable;
+        use iced_runtime::user_interface::UserInterface;
+
+        struct Find(Option<iced::Rectangle>);
+        impl Operation for Find {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn scrollable(
+                &mut self,
+                id: Option<&Id>,
+                bounds: iced::Rectangle,
+                content: iced::Rectangle,
+                _: iced::Vector,
+                _: &mut dyn Scrollable,
+            ) {
+                if id.is_none() && content.height > bounds.height {
+                    self.0 = Some(bounds);
+                }
+            }
+        }
+        let cache = ui.cache.take().unwrap();
+        let mut built = UserInterface::build(app.view(), ui.size, cache, &mut ui.renderer);
+        let mut find = Find(None);
+        built.operate(&ui.renderer, &mut find);
+        ui.cache = Some(built.into_cache());
+        find.0
+    }
+
+    #[test]
+    fn wheel_chains_from_nested_links_drawer_at_its_limit() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        // Narrow enough that the link cards wrap into more rows than the drawer shows.
+        let size = Size::new(820.0, 840.0);
+        let _ = app.update(Message::WindowResized(size));
+        app.ui_prefs.inspector_open = false;
+        show_populated_gallery(&mut app, GalleryKind::Home);
+        app.home_site_gaps_expanded = true;
+
+        let mut ui = PersistentUi::new(size);
+        let drawer = home_drawer_bounds(&mut ui, &app).expect("drawer overflows its cap");
+        let point = iced::Point::new(
+            drawer.x + drawer.width / 2.0,
+            drawer.y + drawer.height / 2.0,
+        );
+        let down = wheel_event(iced::mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 });
+        let mut chained = None;
+        for notch in 0..40 {
+            let (statuses, messages) = ui.step_status(&mut app, point, std::slice::from_ref(&down));
+            let relayed = messages
+                .iter()
+                .any(|m| matches!(m, Message::PageWheel(_) | Message::GalleryScrolled { .. }));
+            if relayed {
+                chained = Some(notch);
+                break;
+            }
+            assert_eq!(
+                statuses,
+                vec![iced::event::Status::Captured],
+                "notch {notch} neither scrolled the drawer nor reached the page"
+            );
+        }
+        let notch = chained.expect("drawer at its limit trapped the wheel");
+        // The links need a few notches first, so the drawer really scrolled before chaining.
+        assert!(notch > 0, "drawer must consume notches while it can scroll");
+        assert!(
+            notch < 12,
+            "page must receive the first notch past the limit"
+        );
+    }
+
+    #[test]
+    fn stuck_control_latch_does_not_turn_scrolling_into_zoom() {
+        let paths = TestPaths::new();
+        let mut app = wheel_test_app(&paths);
+        show_populated_gallery(&mut app, GalleryKind::Home);
+        let point = iced::Point::new(700.0, 300.0);
+        let mut ui = PersistentUi::new(WHEEL_WINDOW);
+        let _ = ui.step(
+            &mut app,
+            point,
+            &[iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                position: point,
+            })],
+        );
+        let mods = |m| iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(m));
+        let down = wheel_event(iced::mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 });
+
+        // Control really held: the notch zooms.
+        let _ = ui.step(&mut app, point, &[mods(iced::keyboard::Modifiers::CTRL)]);
+        crate::widgets::focus::TEST_CONTROL_KEY.with(|c| c.set(Some(true)));
+        let messages = ui.step(&mut app, point, std::slice::from_ref(&down));
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::AdjustTileTargetWidth(_))),
+            "{messages:?}"
+        );
+
+        // The release was lost: the OS says Control is up, so the notch must scroll again.
+        crate::widgets::focus::TEST_CONTROL_KEY.with(|c| c.set(Some(false)));
+        let before = app.home.metrics.scroll_y;
+        let messages = ui.step(&mut app, point, std::slice::from_ref(&down));
+        crate::widgets::focus::TEST_CONTROL_KEY.with(|c| c.set(None));
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, Message::AdjustTileTargetWidth(_))),
+            "{messages:?}"
+        );
+        assert!(app.home.metrics.scroll_y > before, "{messages:?}");
+    }
+
+    #[test]
+    fn wheel_keeps_scrolling_under_a_hovered_tile_across_rebuilds() {
+        let paths = TestPaths::new();
+        let mut app = wheel_test_app(&paths);
+        show_populated_gallery(&mut app, GalleryKind::Home);
+        let ids: Vec<_> = app
+            .home
+            .controller
+            .items()
+            .iter()
+            .map(|w| w.id.as_str().to_string())
+            .collect();
+        for id in &ids {
+            let _ = deliver_thumb(
+                &mut app,
+                GalleryKind::Home,
+                id,
+                Ok(sample_loaded_thumb(false)),
+            );
+        }
+        let point = iced::Point::new(700.0, 300.0);
+        let moved = iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: point });
+        let mut ui = PersistentUi::new(WHEEL_WINDOW);
+        let _ = ui.step(&mut app, point, std::slice::from_ref(&moved));
+        assert!(app.hovered_tile.is_some(), "pointer must rest on a tile");
+        for delta in wheel_down_deltas() {
+            let mut previous = app.home.metrics.scroll_y;
+            for notch in 0..30 {
+                let _ = ui.step(&mut app, point, &[wheel_event(delta)]);
+                let now = app.home.metrics.scroll_y;
+                assert!(now > previous, "notch {notch} of {delta:?} did not scroll");
+                previous = now;
+                if notch % 5 == 0 {
+                    // Real pointers keep sending moves while the wheel spins.
+                    let _ = ui.step(&mut app, point, std::slice::from_ref(&moved));
+                }
+            }
+        }
+    }
+
+    fn hud_ticket(app: &mut WalloraApp, source: HudSource, phase: HudPhase) -> HudTicket {
+        app.hud_life_mut(source)
+            .expect("HUD message is showing")
+            .ticket(source, phase)
+    }
+
+    #[test]
+    fn route_changes_bump_the_slide_epoch_and_back_mirrors_the_direction() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let start = app.route_epoch;
+        let _ = app.update(Message::Navigate(Route::Settings));
+        assert_eq!(app.route_epoch, start + 1, "a new route slides in once");
+        assert_eq!(app.route_dir, 1.0);
+        let _ = app.update(Message::Navigate(Route::Settings));
+        assert_eq!(
+            app.route_epoch,
+            start + 1,
+            "the same route does not re-slide"
+        );
+        assert_eq!(route_direction(Some(&Route::Home), &Route::Home), -1.0);
+        assert_eq!(route_direction(Some(&Route::Home), &Route::Search), 1.0);
+        assert_eq!(route_direction(None, &Route::Home), 1.0);
     }
 
     #[test]
@@ -12982,19 +14438,13 @@ mod tests {
         // Expiry schedules a timer task and fades the matching toast out.
         let task = app.show_toast(HudLevel::Info, "Copied");
         assert!(task.units() > 0, "toast must schedule its own expiry");
-        let first = app.toast.as_ref().unwrap().id;
-        let _ = app.update(Message::ToastExpired(first));
-        let start = app
-            .toast
-            .as_ref()
-            .unwrap()
-            .fade_started
-            .expect("fade starts");
-        assert!(app.subscription_wants_frames());
-        let _ = app.update(Message::AnimationTick(start + TOAST_FADE_DURATION / 2));
-        let mid = app.toast_alpha();
-        assert!(mid > 0.0 && mid < 1.0, "{mid}");
-        let _ = app.update(Message::AnimationTick(start + TOAST_FADE_DURATION));
+        let expire = hud_ticket(&mut app, HudSource::Toast, HudPhase::Expire);
+        let task = app.update(Message::HudTimer(expire));
+        assert!(task.units() > 0, "the fade end is scheduled as a timer");
+        assert!(app.toast.as_ref().unwrap().life.is_fading());
+        // The removal timer alone ends the fade: no AnimationTick was ever delivered.
+        let remove = hud_ticket(&mut app, HudSource::Toast, HudPhase::Remove);
+        let _ = app.update(Message::HudTimer(remove));
         assert!(app.toast.is_none());
         assert!(
             !app.subscription_wants_frames(),
@@ -13003,20 +14453,206 @@ mod tests {
 
         // A stale timer from a replaced toast never touches the newer one.
         let _ = app.show_toast(HudLevel::Info, "One");
-        let old = app.toast.as_ref().unwrap().id;
+        let old = hud_ticket(&mut app, HudSource::Toast, HudPhase::Expire);
         let _ = app.show_toast(HudLevel::Error, "Two");
-        let _ = app.update(Message::ToastExpired(old));
+        let _ = app.update(Message::HudTimer(old));
         let current = app.toast.as_ref().unwrap();
         assert_eq!(current.message, "Two");
-        assert!(current.fade_started.is_none());
+        assert!(!current.life.is_fading());
 
-        // Reduced motion dismisses at the deadline without a fade.
-        let mut prefs = app.ui_prefs.clone();
-        prefs.reduce_motion = Some(true);
-        app.save_ui_prefs(prefs);
-        let id = app.toast.as_ref().unwrap().id;
-        let _ = app.update(Message::ToastExpired(id));
+        // Enabling reduced motion interrupts a fade; there is no invisible frame tail.
+        let expire = hud_ticket(&mut app, HudSource::Toast, HudPhase::Expire);
+        let _ = app.update(Message::HudTimer(expire));
+        assert!(app.toast.as_ref().unwrap().life.is_fading());
+        let _ = app.update(Message::ToggleReduceMotion(true));
         assert!(app.toast.is_none());
+        assert!(!app.subscription_wants_frames());
+
+        // Reduced motion dismisses a new toast at the deadline without a fade.
+        let _ = app.show_toast(HudLevel::Info, "Three");
+        assert!(!app.subscription_wants_frames(), "no entrance animation");
+        let expire = hud_ticket(&mut app, HudSource::Toast, HudPhase::Expire);
+        let _ = app.update(Message::HudTimer(expire));
+        assert!(app.toast.is_none());
+    }
+
+    #[test]
+    fn session_notices_expire_like_toasts_without_animation_frames() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        app.session
+            .set_notice(Some(SessionNotice::warning("Network notice")));
+        // Any update adopts the notice and arms its lifetime.
+        let task = app.update(Message::AnimationTick(Instant::now()));
+        assert!(task.units() > 0, "a notice must schedule its expiry");
+        let hud = app.notice_hud.as_ref().expect("notice tracked");
+        assert_eq!(hud.life.initial_delay(), hud::ALERT_VISIBLE);
+
+        let expire = hud_ticket(&mut app, HudSource::Notice, HudPhase::Expire);
+        assert!(app.update(Message::HudTimer(expire)).units() > 0);
+        assert!(app.session.notice().is_some(), "fading, not yet gone");
+        // A stale copy of the expiry ticket does nothing.
+        let _ = app.update(Message::HudTimer(expire));
+        assert!(app.session.notice().is_some());
+        let remove = hud_ticket(&mut app, HudSource::Notice, HudPhase::Remove);
+        let _ = app.update(Message::HudTimer(remove));
+        assert!(app.session.notice().is_none(), "removed by timer alone");
+        assert!(app.notice_hud.is_none());
+
+        // Info notices use the shorter lifetime and the same text can come back later.
+        app.session.set_notice(Some(SessionNotice::info("Saved")));
+        let _ = app.update(Message::AnimationTick(Instant::now()));
+        assert_eq!(
+            app.notice_hud.as_ref().unwrap().life.initial_delay(),
+            hud::INFO_VISIBLE
+        );
+        // Reduce Motion: expiry removes it at once.
+        let _ = app.update(Message::ToggleReduceMotion(true));
+        let expire = hud_ticket(&mut app, HudSource::Notice, HudPhase::Expire);
+        let _ = app.update(Message::HudTimer(expire));
+        assert!(app.session.notice().is_none());
+        assert!(!app.subscription_wants_frames());
+    }
+
+    #[test]
+    fn hud_unmount_releases_hover_and_focus_then_rearms_on_remount() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let _ = app.show_toast(HudLevel::Info, "Held toast");
+        let id = app.toast.as_ref().unwrap().life.id;
+        let _ = app.update(Message::HudHover(HudSource::Toast, id, true));
+        let _ = app.update(Message::HudFocus(HudSource::Toast, id, true));
+
+        app.active_overlay = Some(ActiveOverlay::CompactMenu);
+        let _ = app.update(Message::AnimationTick(Instant::now()));
+        assert!(!app.toast.as_ref().unwrap().life.is_held());
+        let _ = app.update(Message::HudHover(HudSource::Toast, id, true));
+        assert!(!app.toast.as_ref().unwrap().life.is_held());
+        let hidden = hud_ticket(&mut app, HudSource::Toast, HudPhase::Expire);
+        let _ = app.update(Message::HudTimer(hidden));
+        assert!(!app.toast.as_ref().unwrap().life.is_fading());
+
+        app.active_overlay = None;
+        let rearmed = app.update(Message::AnimationTick(Instant::now()));
+        assert!(rearmed.units() > 0);
+        let expire = hud_ticket(&mut app, HudSource::Toast, HudPhase::Expire);
+        let _ = app.update(Message::HudTimer(expire));
+        assert!(app.toast.as_ref().unwrap().life.is_fading());
+    }
+
+    #[test]
+    fn identical_session_notice_replacement_during_fade_gets_a_new_lifetime() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let notice = SessionNotice::info("Saved");
+        app.session.set_notice(Some(notice.clone()));
+        let _ = app.update(Message::AnimationTick(Instant::now()));
+        let expire = hud_ticket(&mut app, HudSource::Notice, HudPhase::Expire);
+        let _ = app.update(Message::HudTimer(expire));
+        let remove = hud_ticket(&mut app, HudSource::Notice, HudPhase::Remove);
+
+        app.session.set_notice(Some(notice));
+        let _ = app.update(Message::AnimationTick(Instant::now()));
+        let life = &app.notice_hud.as_ref().unwrap().life;
+        assert_ne!(life.id, expire.id);
+        assert!(!life.is_fading());
+        assert_eq!(life.initial_delay(), hud::INFO_VISIBLE);
+        let _ = app.update(Message::HudTimer(remove));
+        assert!(app.session.notice().is_some());
+    }
+
+    #[test]
+    fn hud_hover_and_keyboard_focus_pause_expiry_until_released() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        app.session.set_notice(Some(SessionNotice::info("Hold me")));
+        let _ = app.update(Message::AnimationTick(Instant::now()));
+        let _ = app.show_toast(HudLevel::Info, "Toast beside it");
+        assert!(app.notice_hud.is_some() && app.toast.is_some(), "both show");
+
+        let id = app.notice_hud.as_ref().unwrap().life.id;
+        let _ = app.update(Message::HudHover(HudSource::Notice, id, true));
+        let held_ticket = hud_ticket(&mut app, HudSource::Notice, HudPhase::Expire);
+        let _ = app.update(Message::HudTimer(held_ticket));
+        assert!(
+            !app.notice_hud.as_ref().unwrap().life.is_fading(),
+            "hovered notice must not fade"
+        );
+        // Keyboard focus keeps the hold after the pointer leaves.
+        let _ = app.update(Message::HudFocus(HudSource::Notice, id, true));
+        assert_eq!(
+            app.update(Message::HudHover(HudSource::Notice, id, false))
+                .units(),
+            0
+        );
+        assert!(app.notice_hud.as_ref().unwrap().life.is_held());
+        // Leaving re-arms a fresh expiry timer.
+        let resumed = app.update(Message::HudFocus(HudSource::Notice, id, false));
+        assert!(resumed.units() > 0);
+        let expire = hud_ticket(&mut app, HudSource::Notice, HudPhase::Expire);
+        assert_ne!(expire.epoch, held_ticket.epoch);
+        let _ = app.update(Message::HudTimer(expire));
+        assert!(app.notice_hud.as_ref().unwrap().life.is_fading());
+        // The unrelated toast was never paused.
+        assert!(!app.toast.as_ref().unwrap().life.is_held());
+    }
+
+    #[test]
+    fn replacing_a_hud_pill_rechecks_the_stationary_pointer_and_ignores_old_holds() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let size = Size::new(1000.0, 720.0);
+        let _ = app.update(Message::ToggleReduceMotion(true));
+        let _ = app.show_toast(HudLevel::Info, "Saved");
+        let old = app.toast.as_ref().unwrap().life.id;
+        let point =
+            scrollable_free_focusable_bounds(&app, size, &app.header_ids.toast_dismiss).center();
+        let mut ui = PersistentUi::new(size);
+        let moved = iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: point });
+        ui.step(&mut app, point, std::slice::from_ref(&moved));
+        assert!(app.toast.as_ref().unwrap().life.is_held());
+
+        let _ = app.show_toast(HudLevel::Info, "Saved");
+        let current = app.toast.as_ref().unwrap().life.id;
+        let _ = app.update(Message::HudFocus(HudSource::Toast, old, true));
+        assert!(!app.toast.as_ref().unwrap().life.is_held());
+        let events = ui.step(&mut app, point, &[moved]);
+        assert!(events.iter().any(|message| matches!(
+            message,
+            Message::HudHover(HudSource::Toast, id, true) if *id == current
+        )));
+        let _ = app.update(Message::HudHover(HudSource::Toast, old, false));
+        assert!(app.toast.as_ref().unwrap().life.is_held());
+
+        let outside = iced::Point::ORIGIN;
+        ui.step(
+            &mut app,
+            outside,
+            &[iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                position: outside,
+            })],
+        );
+        assert!(!app.toast.as_ref().unwrap().life.is_held());
+    }
+
+    #[test]
+    fn settings_cards_fill_the_scroll_viewport_at_compact_and_wide_sizes() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let _ = app.update(Message::Navigate(Route::Settings));
+        let settings_id = Id::new(views::settings::SCROLL_ID);
+
+        for size in [Size::new(720.0, 370.0), Size::new(1320.0, 840.0)] {
+            let _ = app.update(Message::WindowResized(size));
+            let (_, viewport, content) = scrollable_bounds(&app, size)
+                .into_iter()
+                .find(|(id, _, _)| id.as_ref() == Some(&settings_id))
+                .expect("Settings scrollable");
+            assert!(
+                (viewport.width - content.width).abs() < 0.5,
+                "Settings content must fill the viewport at {size:?}: {viewport:?}, {content:?}"
+            );
+        }
     }
 
     /// Lays out `app.view()` at `size` and returns every scrollable's (id, bounds, content bounds).
@@ -13446,13 +15082,501 @@ mod tests {
         let _ = app.update(Message::ToggleCompactMenu);
         let ids = focusable_ids(&app, narrow);
         for id in [
-            "compact-menu-spotlight",
-            "compact-menu-zoom-out",
-            "compact-menu-zoom-in",
-            "compact-menu-tile-fit",
-            "compact-menu-shortcuts",
+            Id::new("gallery-zoom-slider"),
+            app.header_ids.tile_fit_toggle.clone(),
+            Id::new("view-option-fill"),
+            app.header_ids.shortcut_help_button.clone(),
+            app.header_ids.wallhaven_hub_button.clone(),
         ] {
-            assert!(ids.contains(&Id::new(id)), "{id} missing from compact menu");
+            assert!(ids.contains(&id), "{id:?} missing from compact menu");
+        }
+    }
+
+    /// On a short, narrow window the compact Menu and Keyboard Shortcuts sheets scroll inside the
+    /// window, and Tab reaches their last action with that action scrolled into view.
+    #[test]
+    fn compact_menu_and_help_scroll_and_tab_reaches_the_last_action() {
+        use iced::advanced::layout::{self, Layout};
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+        use iced::advanced::widget::operation::{
+            self, Focusable, Operation, Scrollable, focusable,
+        };
+        use iced::{Font, Pixels, Rectangle, Vector};
+
+        struct FocusInfo {
+            id: Option<Id>,
+            /// Focused bounds mapped through every scroll ancestor, innermost first.
+            visible_top: f32,
+            visible_bottom: f32,
+            viewport: Rectangle,
+            offset: f32,
+        }
+
+        #[derive(Default)]
+        struct Probe {
+            pending: Option<(Rectangle, f32)>,
+            ancestors: Vec<(Rectangle, f32)>,
+            found: Option<FocusInfo>,
+        }
+
+        impl Operation<FocusInfo> for Probe {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<FocusInfo>)) {
+                let viewport = self.pending.take();
+                self.ancestors.extend(viewport);
+                visit(self);
+                if viewport.is_some() {
+                    self.ancestors.pop();
+                }
+            }
+            fn scrollable(
+                &mut self,
+                _id: Option<&Id>,
+                bounds: Rectangle,
+                _content: Rectangle,
+                translation: Vector,
+                _state: &mut dyn Scrollable,
+            ) {
+                self.pending = Some((bounds, translation.y));
+            }
+            fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+                if !state.is_focused() {
+                    return;
+                }
+                let mut top = bounds.y;
+                let mut bottom = bounds.y + bounds.height;
+                let mut viewport = Rectangle::with_size(Size::new(f32::MAX, f32::MAX));
+                let mut offset = 0.0;
+                for (vp, off) in self.ancestors.iter().rev() {
+                    top -= off;
+                    bottom -= off;
+                    viewport = *vp;
+                    offset = *off;
+                }
+                self.found = Some(FocusInfo {
+                    id: id.cloned(),
+                    visible_top: top,
+                    visible_bottom: bottom,
+                    viewport,
+                    offset,
+                });
+            }
+            fn finish(&self) -> operation::Outcome<FocusInfo> {
+                match &self.found {
+                    Some(info) => operation::Outcome::Some(FocusInfo {
+                        id: info.id.clone(),
+                        visible_top: info.visible_top,
+                        visible_bottom: info.visible_bottom,
+                        viewport: info.viewport,
+                        offset: info.offset,
+                    }),
+                    None => operation::Outcome::None,
+                }
+            }
+        }
+
+        fn run_op<T: Send + 'static>(
+            app: &WalloraApp,
+            tree: &mut Tree,
+            renderer: &iced::Renderer,
+            bounds: Size,
+            op: impl Operation<T> + 'static,
+        ) -> Option<T> {
+            let mut ui = app.view();
+            tree.diff(&ui);
+            let mut current: Box<dyn Operation<T>> = Box::new(op);
+            loop {
+                let node = ui.as_widget_mut().layout(
+                    tree,
+                    renderer,
+                    &layout::Limits::new(Size::ZERO, bounds),
+                );
+                {
+                    let mut erased = operation::black_box(current.as_mut());
+                    ui.as_widget_mut()
+                        .operate(tree, Layout::new(&node), renderer, &mut erased);
+                }
+                match current.finish() {
+                    operation::Outcome::None => return None,
+                    operation::Outcome::Some(v) => return Some(v),
+                    operation::Outcome::Chain(next) => current = next,
+                }
+            }
+        }
+
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(<iced::Renderer as Headless>::new(
+                Font::default(),
+                Pixels(16.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+
+        for (size, overlay) in [
+            (Size::new(480.0, 247.0), ActiveOverlay::CompactMenu),
+            (Size::new(520.0, 300.0), ActiveOverlay::CompactMenu),
+            (Size::new(480.0, 247.0), ActiveOverlay::ShortcutHelp),
+        ] {
+            let paths = TestPaths::new();
+            let mut app = test_app(&paths);
+            let _ = app.update(Message::WindowResized(size));
+            match overlay {
+                ActiveOverlay::CompactMenu => {
+                    assert!(app.layout.show_settings_in_menu());
+                    let _ = app.update(Message::ToggleCompactMenu);
+                }
+                _ => {
+                    let _ = app.update(Message::OpenShortcutHelp);
+                }
+            }
+            assert_eq!(app.active_overlay, Some(overlay));
+
+            // The sheet is a scroller that fits the window and holds more than it shows.
+            let scrolls = scrollable_bounds(&app, size);
+            let (_, bounds, content) = scrolls
+                .iter()
+                .filter(|(_, b, _)| b.y + b.height <= size.height + 0.5)
+                .max_by(|a, b| a.2.height.total_cmp(&b.2.height))
+                .expect("overlay scrollable");
+            assert!(
+                bounds.y + bounds.height <= size.height + 0.5,
+                "{overlay:?} at {size:?} overflows the window: {bounds:?}"
+            );
+            let must_scroll = content.height > bounds.height + 0.5;
+            if overlay == ActiveOverlay::ShortcutHelp && size.height < 280.0 {
+                assert!(must_scroll, "long help must scroll at {size:?}");
+            }
+
+            let target = if overlay == ActiveOverlay::CompactMenu {
+                app.header_ids.shortcut_help_button.clone()
+            } else {
+                app.shortcut_help_close_id.clone()
+            };
+            let last = format!("{target:?}");
+            let mut tree = Tree::new(app.view());
+            let mut reached = None;
+            let mut scrolled = false;
+            for _ in 0..40 {
+                let _ = run_op(
+                    &app,
+                    &mut tree,
+                    &renderer,
+                    size,
+                    focusable::focus_next::<()>(),
+                );
+                let _ = run_op(
+                    &app,
+                    &mut tree,
+                    &renderer,
+                    size,
+                    crate::widgets::focus::reveal_focused::<()>(),
+                );
+                let info = run_op(&app, &mut tree, &renderer, size, Probe::default())
+                    .expect("a control holds focus");
+                if info.offset > 0.5 {
+                    scrolled = true;
+                }
+                if info.id.as_ref() == Some(&target) {
+                    reached = Some(info);
+                    break;
+                }
+            }
+            let info = reached.unwrap_or_else(|| panic!("Tab never reached {last} in {overlay:?}"));
+            assert!(
+                info.visible_top >= info.viewport.y - 0.5
+                    && info.visible_bottom <= info.viewport.y + info.viewport.height + 0.5,
+                "{last} not scrolled into view at {size:?}: {:?}-{:?} in {:?}",
+                info.visible_top,
+                info.visible_bottom,
+                info.viewport
+            );
+            if overlay == ActiveOverlay::CompactMenu && must_scroll {
+                assert!(
+                    scrolled,
+                    "reaching {last} at {size:?} should scroll the menu"
+                );
+            }
+        }
+    }
+
+    /// The compact Detail toolbar keeps Back and Save visible and gives the wallpaper id its own
+    /// room: no chip overlaps another, at the smallest windows too (480x247 was overlapping).
+    #[test]
+    fn compact_detail_toolbar_keeps_back_and_save_without_overlap() {
+        for size in [
+            Size::new(480.0, 247.0),
+            Size::new(520.0, 300.0),
+            Size::new(640.0, 360.0),
+            Size::new(720.0, 370.0),
+        ] {
+            let paths = TestPaths::new();
+            let mut app = test_app(&paths);
+            let _ = app.update(Message::WindowResized(size));
+            // Run both a normal Browse Save action and the longest Collections / retry case.
+            for (source, origin, failed) in [
+                (Route::Home, GalleryKind::Home, false),
+                (Route::Collections, GalleryKind::Collections, true),
+            ] {
+                let _ = app.update(Message::Navigate(source.clone()));
+                app.push_nav_stack(source);
+                let w = sample_wallpaper("dt72", Purity::Sfw);
+                let _ = app.open_detail(w.id.clone(), Some(w.clone()), origin);
+                if let Some(detail) = &mut app.detail {
+                    detail.metadata = DetailMetadataState::Loaded(Box::new(w));
+                    if failed {
+                        detail.download = DetailDownloadState::Failed {
+                            message: "Test download failed".to_owned(),
+                            part_path: None,
+                        };
+                    }
+                }
+                let ids = [
+                    app.detail_back_focus_id.clone(),
+                    app.detail_save_focus_id.clone(),
+                    Id::new("detail-toggle-actual-size"),
+                    Id::new("detail-refresh"),
+                ];
+                let rects: Vec<_> = ids
+                    .iter()
+                    .map(|id| scrollable_free_focusable_bounds(&app, size, id))
+                    .collect();
+                for (id, rect) in ids.iter().zip(&rects) {
+                    assert!(
+                        rect.x >= 0.0
+                            && rect.x + rect.width
+                                <= size.width - app.layout.horizontal_gutter + 0.5
+                            && rect.y + rect.height <= 120.0,
+                        "{id:?} outside the toolbar at {size:?}: {rect:?}"
+                    );
+                }
+                for pair in rects.windows(2) {
+                    assert!(
+                        pair[0].x + pair[0].width <= pair[1].x + 0.5,
+                        "toolbar controls overlap at {size:?}: {:?} / {:?}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+                // The id text sits between Save and `1:1`; it needs room for a six-character id.
+                let (save, actual) = (rects[1], rects[2]);
+                let room = actual.x - (save.x + save.width);
+                assert!(
+                    room >= 60.0,
+                    "wallpaper id has only {room}px at {size:?} (retry: {failed})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_view_menu_keeps_gallery_controls_after_the_toolbar_redesign() {
+        let size = Size::new(1280.0, 760.0);
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let _ = app.update(Message::WindowResized(size));
+        show_populated_gallery(&mut app, GalleryKind::Home);
+        assert!(app.layout.sidebar_visible);
+        assert!(focusable_ids(&app, size).contains(&app.header_ids.compact_menu_button));
+        assert!(!focusable_ids(&app, size).contains(&Id::new("gallery-zoom-slider")));
+        let _ = app.update(Message::ToggleCompactMenu);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::CompactMenu));
+        let controls = focusable_ids(&app, size);
+        assert!(controls.contains(&app.header_ids.compact_menu_close));
+        assert!(controls.contains(&Id::new("gallery-zoom-slider")));
+        assert!(controls.contains(&app.header_ids.tile_fit_toggle));
+        assert!(controls.contains(&app.header_ids.inspector_toggle));
+        assert!(controls.contains(&app.header_ids.shortcut_help_button));
+        let _ = app.update(Message::DismissOverlay);
+        assert!(app.active_overlay.is_none());
+        let backdrop_target = "settings-backdrop-acrylic";
+        let _ = app.update(Message::SettingsJump(backdrop_target));
+        assert!(focusable_ids(&app, size).contains(&Id::new(backdrop_target)));
+        assert_eq!(app.route, Route::Settings);
+    }
+
+    #[test]
+    fn toolbar_always_drags_and_has_traffic_lights() {
+        use iced::mouse::{Button, Event as MouseEvent};
+
+        for width in [900.0, 1280.0] {
+            let size = Size::new(width, 800.0);
+            let paths = TestPaths::new();
+            let mut app = test_app(&paths);
+            let _ = app.update(Message::WindowResized(size));
+            let mut ui = PersistentUi::new(size);
+            let point = iced::Point::new(width * 0.5, 24.0);
+            let messages = ui.step(
+                &mut app,
+                point,
+                &[
+                    iced::Event::Mouse(MouseEvent::CursorMoved { position: point }),
+                    iced::Event::Mouse(MouseEvent::ButtonPressed(Button::Left)),
+                ],
+            );
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| matches!(message, Message::WindowDragStart)),
+                "no caption drag at {width}px"
+            );
+            let ids = focusable_ids(&app, size);
+            assert!(ids.contains(&Id::new("window-close")));
+            assert!(ids.contains(&app.header_ids.spotlight_button));
+            assert!(ids.contains(&app.header_ids.compact_menu_button));
+        }
+    }
+
+    #[test]
+    fn view_and_settings_share_the_framing_order() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let size = Size::new(1280.0, 800.0);
+        let _ = app.update(Message::WindowResized(size));
+        let _ = app.update(Message::ToggleCompactMenu);
+        let view = focusable_ids(&app, size);
+        let order = |ids: &[Id], fill: Id, fit: Id| {
+            ids.iter().position(|id| id == &fill).unwrap()
+                < ids.iter().position(|id| id == &fit).unwrap()
+        };
+        assert!(order(
+            &view,
+            Id::new("view-option-fill"),
+            app.header_ids.tile_fit_toggle.clone()
+        ));
+        let _ = app.update(Message::Navigate(Route::Settings));
+        let settings = focusable_ids(&app, size);
+        assert!(order(
+            &settings,
+            Id::new("settings-framing-cover"),
+            Id::new("settings-framing-contain")
+        ));
+    }
+
+    #[test]
+    fn sidebar_slide_reverses_and_stops_requesting_frames() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        app.ui_prefs.reduce_motion = Some(false);
+        app.apply_layout_metrics(Size::new(1280.0, 800.0));
+        let start = Instant::now();
+        assert_eq!(app.sidebar_progress(), 1.0);
+        assert!(!app.subscription_wants_frames());
+
+        let _ = app.toggle_sidebar_at(start);
+        assert!(!app.layout.sidebar_visible);
+        let halfway = start + motion::exit_of(motion::MEDIUM) / 2;
+        let _ = app.update(Message::AnimationTick(halfway));
+        let closing = app.sidebar_progress();
+        assert!(closing > 0.0 && closing < 1.0 && app.subscription_wants_frames());
+
+        let _ = app.toggle_sidebar_at(halfway);
+        assert!(app.layout.sidebar_visible);
+        assert_eq!(app.sidebar_progress(), closing);
+        let next_frame = halfway + Duration::from_millis(20);
+        let _ = app.update(Message::AnimationTick(next_frame));
+        assert!(app.sidebar_progress() > closing);
+        let _ = app.update(Message::AnimationTick(halfway + motion::MEDIUM));
+        assert_eq!(app.sidebar_progress(), 1.0);
+        assert!(!app.subscription_wants_frames());
+
+        let _ = app.toggle_sidebar_at(halfway + motion::MEDIUM);
+        let _ = app.update(Message::ToggleReduceMotion(true));
+        assert_eq!(app.sidebar_progress(), 0.0);
+        assert!(!app.subscription_wants_frames());
+        let _ = app.update(Message::ToggleSidebar);
+        assert_eq!(app.sidebar_progress(), 1.0);
+        assert!(!app.subscription_wants_frames());
+    }
+
+    #[test]
+    fn view_controls_are_available_with_or_without_sidebar() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        for (size, collapsed) in [
+            (Size::new(480.0, 247.0), false),
+            (Size::new(720.0, 370.0), false),
+            (Size::new(1280.0, 800.0), true),
+        ] {
+            app.sidebar_collapsed = collapsed;
+            let _ = app.update(Message::WindowResized(size));
+            show_populated_gallery(&mut app, GalleryKind::Home);
+            let controls = focusable_ids(&app, size);
+            assert!(
+                controls.contains(&app.header_ids.spotlight_button),
+                "Quick search at {size:?}"
+            );
+            assert!(
+                controls.contains(&app.header_ids.compact_menu_button),
+                "View at {size:?}"
+            );
+            let _ = app.update(Message::ToggleCompactMenu);
+            assert_eq!(app.active_overlay, Some(ActiveOverlay::CompactMenu));
+            assert!(focusable_ids(&app, size).contains(&app.header_ids.shortcut_help_button));
+            let _ = app.update(Message::DismissOverlay);
+        }
+    }
+
+    #[test]
+    fn settings_jump_keeps_target_but_normal_return_starts_at_appearance() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let _ = app.update(Message::SettingsJump("settings-about"));
+        assert_eq!(app.settings_active_section, "settings-about");
+        let _ = app.update(Message::Navigate(Route::Home));
+        let _ = app.update(Message::SettingsSectionVisible("settings-about"));
+        let _ = app.update(Message::Navigate(Route::Settings));
+        assert_eq!(app.settings_active_section, "settings-backdrop-acrylic");
+    }
+
+    #[test]
+    fn high_contrast_suspends_motion_even_with_explicit_animation_preference() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        app.ui_prefs.reduce_motion = Some(false);
+        app.system_high_contrast = true;
+        assert!(app.effective_reduce_motion());
+        assert!(!app.subscription_wants_frames());
+    }
+
+    #[test]
+    fn high_contrast_switches_the_whole_theme_not_only_the_shell() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        app.system_high_contrast = false;
+        assert!(!crate::theme::is_high_contrast(&app.theme()));
+        app.system_high_contrast = true;
+        assert!(crate::theme::is_high_contrast(&app.theme()));
+    }
+
+    #[test]
+    fn shortcut_help_lists_every_bound_key() {
+        use crate::widgets::spotlight::SHORTCUT_HELP_ENTRIES;
+        let keys: Vec<&str> = SHORTCUT_HELP_ENTRIES.iter().map(|(k, _)| *k).collect();
+        for needed in [
+            "?",
+            "Tab / Shift Tab",
+            "↑ / ↓",
+            "PgUp / PgDn",
+            "Home / End",
+            "Enter",
+            "R",
+            "[ / ]",
+        ] {
+            assert!(keys.contains(&needed), "help is missing {needed:?}");
+        }
+        // Each listed bare key really is bound.
+        use iced::keyboard::{Key, key::Named};
+        for (key, expected) in [
+            (Key::Named(Named::ArrowDown), GridKey::Down),
+            (Key::Named(Named::PageDown), GridKey::PageDown),
+            (Key::Named(Named::Home), GridKey::Home),
+            (Key::Named(Named::Enter), GridKey::Activate),
+            (Key::Character("r".into()), GridKey::RetryThumbnail),
+        ] {
+            assert_eq!(GridKey::from_iced_key(&key), Some(expected));
         }
     }
 
@@ -14002,7 +16126,7 @@ mod tests {
         let _ = app.update(Message::SetBackdropMode(BackdropMode::Mica));
         let _ = app.update(Message::ToggleReduceMotion(true));
         let _ = app.update(Message::ToggleAlwaysShowMeta(true));
-        let _ = app.update(Message::ToggleTileFitMode);
+        let _ = app.update(Message::SetTileFitMode(false));
         assert_eq!(app.scale_factor(), 1.25);
         assert_eq!(app.home.metrics.tile_target_width, 420.0);
 
@@ -14014,5 +16138,712 @@ mod tests {
         assert_eq!(reloaded.ui_prefs.reduce_motion, Some(true));
         assert!(reloaded.ui_prefs.always_show_tile_meta);
         assert!(!reloaded.ui_prefs.tile_fit_cover);
+    }
+
+    #[test]
+    fn glass_appearance_follows_preferences_and_os_switches() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        app.vibrancy_active = true;
+        assert!(!app.glass_appearance_for_surface(true).dwm_active);
+        assert_eq!(
+            app.glass_appearance_for_surface(false).mode,
+            crate::theme::GlassMode::Glass
+        );
+
+        app.system_transparency = false;
+        assert_eq!(
+            app.glass_appearance_for_surface(false).mode,
+            crate::theme::GlassMode::Frosted
+        );
+        assert_eq!(
+            app.dwm_backdrop_mode(),
+            BackdropMode::Solid,
+            "DWM backdrop is cleared too"
+        );
+        app.system_transparency = true;
+        assert_eq!(app.dwm_backdrop_mode(), BackdropMode::Acrylic);
+
+        app.ui_prefs.backdrop_mode = BackdropMode::Solid;
+        assert_eq!(
+            app.glass_appearance_for_surface(false).mode,
+            crate::theme::GlassMode::Frosted
+        );
+        assert!(!app.glass_appearance_for_surface(false).dwm_active);
+        app.ui_prefs.backdrop_mode = BackdropMode::Acrylic;
+
+        app.system_high_contrast = true;
+        assert_eq!(
+            app.glass_appearance_for_surface(false).mode,
+            crate::theme::GlassMode::Solid
+        );
+        assert!(
+            app.effective_reduce_motion(),
+            "high contrast never animates"
+        );
+        assert_eq!(app.dwm_backdrop_mode(), BackdropMode::Solid);
+        app.system_high_contrast = false;
+
+        app.ui_prefs.reduce_motion = Some(true);
+        assert!(app.glass_appearance_for_surface(false).reduce_motion);
+    }
+
+    #[test]
+    fn the_shell_stacks_the_backdrop_below_the_chrome_without_taking_input() {
+        use iced::Rectangle;
+        use iced::advanced::layout::{self, Layout};
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+        use iced::mouse;
+        let paths = TestPaths::new();
+        let app = test_app(&paths);
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(<iced::Renderer as Headless>::new(
+                iced::Font::default(),
+                iced::Pixels(16.0),
+                Some("tiny-skia"),
+            ))
+            .expect("tiny-skia");
+        let size = Size::new(1400.0, 900.0);
+        let mut view = app.view();
+        let mut tree = Tree::new(&view);
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        // Root stack: the backdrop covers the window and sits first (bottom).
+        let layers: Vec<_> = Layout::new(&node).children().collect();
+        assert!(layers.len() >= 2, "ambient backdrop plus the shell");
+        assert_eq!(layers[0].bounds(), Rectangle::with_size(size));
+        // Over empty window chrome the cursor still falls through to the pointer-less backdrop.
+        assert_eq!(
+            view.as_widget().mouse_interaction(
+                &tree,
+                Layout::new(&node),
+                mouse::Cursor::Available(iced::Point::new(700.0, 25.0)),
+                &Rectangle::with_size(size),
+                &renderer,
+            ),
+            mouse::Interaction::None
+        );
+    }
+
+    /// Every gallery page keeps one full, real tile row (the grid's own padding plus the tile
+    /// height the grid will draw at that size) at the smallest shell sizes, with the route's
+    /// optional chrome (folded options drawer, expanded Home links) both closed and open.
+    #[test]
+    fn compact_gallery_routes_keep_a_full_tile_row() {
+        use crate::widgets::gallery_grid::{GRID_PADDING, MIN_TILE_HEIGHT};
+        /// Floor for an open folded drawer on windows shorter than 360 px (480x247 is the extreme).
+        const MIN_OPEN_GALLERY_VIEWPORT: f32 = 64.0;
+        let mut measured = Vec::new();
+        let mut failures = Vec::new();
+        for size in [
+            Size::new(480.0, 247.0),
+            Size::new(480.0, 300.0),
+            Size::new(640.0, 360.0),
+            Size::new(720.0, 370.0),
+            Size::new(1100.0, 370.0),
+            Size::new(1280.0, 800.0),
+        ] {
+            for kind in [
+                GalleryKind::Home,
+                GalleryKind::Search,
+                GalleryKind::Collections,
+                GalleryKind::Tag,
+                GalleryKind::Uploader,
+            ] {
+                for chrome_open in [false, true] {
+                    let paths = TestPaths::new();
+                    let mut app = test_app(&paths);
+                    app.ui_prefs.inspector_open = false;
+                    let _ = app.update(Message::WindowResized(size));
+                    show_populated_gallery(&mut app, kind);
+                    if chrome_open {
+                        match kind {
+                            GalleryKind::Home => {
+                                let _ = app.update(Message::HomeToggleSiteGaps);
+                            }
+                            GalleryKind::Search => continue,
+                            _ if app.layout.compact_height => {
+                                let _ = app.update(Message::ToggleCompactOptions);
+                                assert!(app.compact_options_open(), "{kind:?} options drawer");
+                            }
+                            _ => continue,
+                        }
+                    }
+                    let id = app.gallery_scrollable_id(kind).clone();
+                    let scrolls = scrollable_bounds(&app, size);
+                    let (_, bounds, content) = scrolls
+                        .iter()
+                        .find(|(sid, ..)| sid.as_ref() == Some(&id))
+                        .cloned()
+                        .unwrap_or_else(|| panic!("{kind:?} gallery scrollable missing"));
+                    // The runtime reports the real viewport back, and the grid sizes its tiles
+                    // from it: measure the row the grid will actually draw.
+                    let _ = app.update(Message::GalleryScrolled {
+                        kind,
+                        offset_y: 0.0,
+                        viewport_width: bounds.width,
+                        viewport_height: bounds.height,
+                        content_height: content.height,
+                    });
+                    let height = bounds.height;
+                    let tile = app.gallery_metrics(kind).tile_height();
+                    let row = GRID_PADDING + tile;
+                    measured.push(format!(
+                        "{kind:?} {size:?} chrome_open={chrome_open}: viewport {height} / row {row}"
+                    ));
+                    // A folded drawer is the user's own choice and cannot always leave a whole
+                    // row on very short windows; there it must still leave a scrollable sliver.
+                    let required = if chrome_open && size.height < 360.0 {
+                        MIN_OPEN_GALLERY_VIEWPORT
+                    } else {
+                        row
+                    };
+                    if height < required || (tile > MIN_TILE_HEIGHT && height < row) {
+                        failures.push(format!(
+                            "{kind:?} at {size:?} (chrome open: {chrome_open}): gallery viewport \
+                             {height}px, tile row {row}px, required {required}px"
+                        ));
+                    }
+                }
+            }
+        }
+        eprintln!("{}", measured.join("\n"));
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// `WALLORA_GLASS_OFF`, `BackdropMode::Solid`, a disabled Windows transparency setting and high
+    /// contrast all share one CPU fallback: no glass or aurora WGSL runs, in the same state.
+    #[test]
+    fn every_fallback_condition_bypasses_both_shaders_consistently() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        app.system_transparency = true;
+        app.system_high_contrast = false;
+        app.glass_off = false;
+        app.ui_prefs.backdrop_mode = BackdropMode::Acrylic;
+        assert!(!app.glass_appearance_for_surface(false).shader_chrome());
+        app.vibrancy_active = true;
+        assert!(!app.glass_appearance_for_surface(true).shader_chrome());
+        assert!(app.glass_appearance_for_surface(false).shader_chrome());
+
+        app.glass_off = true;
+        assert!(
+            !app.glass_appearance_for_surface(false).shader_chrome(),
+            "kill switch"
+        );
+        app.glass_off = false;
+        app.ui_prefs.backdrop_mode = BackdropMode::Solid;
+        assert!(
+            !app.glass_appearance_for_surface(false).shader_chrome(),
+            "solid backdrop"
+        );
+        app.ui_prefs.backdrop_mode = BackdropMode::Acrylic;
+        app.system_transparency = false;
+        assert!(
+            !app.glass_appearance_for_surface(false).shader_chrome(),
+            "OS transparency off"
+        );
+        app.system_transparency = true;
+        app.system_high_contrast = true;
+        assert!(
+            !app.glass_appearance_for_surface(false).shader_chrome(),
+            "high contrast"
+        );
+    }
+
+    fn key_event(key: iced::keyboard::Key) -> iced::Event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    }
+
+    fn bare_keys() -> Vec<iced::keyboard::Key> {
+        use iced::keyboard::Key;
+        use iced::keyboard::key::Named;
+        vec![
+            Key::Named(Named::Space),
+            Key::Character("[".into()),
+            Key::Character("]".into()),
+            Key::Character("z".into()),
+            Key::Character("?".into()),
+        ]
+    }
+
+    fn click_focusable(ui: &mut PersistentUi, app: &mut WalloraApp, id: &Id) {
+        use iced::mouse::{Button, Event as MouseEvent};
+        let bounds = scrollable_free_focusable_bounds(app, ui.size, id);
+        let point = bounds.center();
+        let _ = ui.step(
+            app,
+            point,
+            &[
+                iced::Event::Mouse(MouseEvent::CursorMoved { position: point }),
+                iced::Event::Mouse(MouseEvent::ButtonPressed(Button::Left)),
+                iced::Event::Mouse(MouseEvent::ButtonReleased(Button::Left)),
+            ],
+        );
+    }
+
+    fn scrollable_free_focusable_bounds(
+        app: &WalloraApp,
+        size: Size,
+        target: &Id,
+    ) -> iced::Rectangle {
+        use iced::advanced::layout::{self, Layout};
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+        use iced::advanced::widget::operation::{Focusable, Operation};
+        use iced::{Font, Pixels};
+        struct Find(Id, Option<iced::Rectangle>);
+        impl Operation for Find {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(&mut self, id: Option<&Id>, b: iced::Rectangle, _s: &mut dyn Focusable) {
+                if id == Some(&self.0) {
+                    self.1 = Some(b);
+                }
+            }
+        }
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(<iced::Renderer as Headless>::new(
+                Font::default(),
+                Pixels(16.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let mut ui = app.view();
+        let mut tree = Tree::new(&ui);
+        let node =
+            ui.as_widget_mut()
+                .layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        let mut find = Find(target.clone(), None);
+        ui.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut find);
+        find.1
+            .unwrap_or_else(|| panic!("{target:?} is not in the view"))
+    }
+
+    /// Feeds each bare key through the real widget tree, then through the keyboard subscription
+    /// the way the runtime does for events no widget captured.
+    fn press_bare_keys_with_real_input(ui: &mut PersistentUi, app: &mut WalloraApp) {
+        let point = iced::Point::new(10.0, 10.0);
+        for key in bare_keys() {
+            let event = key_event(key);
+            let (statuses, mut messages) = ui.step_status(app, point, std::slice::from_ref(&event));
+            if statuses.first() == Some(&iced::event::Status::Ignored)
+                && let Some(message) = app_keyboard_event(
+                    event,
+                    iced::event::Status::Ignored,
+                    iced::window::Id::unique(),
+                )
+            {
+                messages.push(message.clone());
+                let _ = app.update(message);
+            }
+        }
+    }
+
+    /// With a modal sheet open and the pointer having cleared every button's focus (buttons do not
+    /// take focus on click), bare keys must not reach the page beneath, and `?` may only close
+    /// Shortcut Help. Unapplied filter edits survive.
+    #[test]
+    fn bare_keys_never_leak_through_modal_sheets_after_a_click_clears_focus() {
+        let size = Size::new(1280.0, 800.0);
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        app.ui_prefs.inspector_open = false;
+        let _ = app.update(Message::WindowResized(size));
+        let _ = app.update(Message::Navigate(Route::Search));
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Search,
+            1,
+            Ok(sample_page(&["a", "b", "c"], 1, 1, None)),
+        );
+        app.set_gallery_selected(GalleryKind::Search, Some(1));
+
+        // Search Filters sheet with an unapplied edit.
+        let _ = app.update(Message::SearchToggleFiltersPanel);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::SearchFilters));
+        let mut ui = PersistentUi::new(size);
+        click_focusable(&mut ui, &mut app, &Id::new("search-modal-cat-anime"));
+        let draft_before = app.search_filters_draft.clone().expect("draft");
+        assert_ne!(
+            draft_before.filters.categories,
+            app.search.controller.filters().categories,
+            "the click edited the draft"
+        );
+        press_bare_keys_with_real_input(&mut ui, &mut app);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::SearchFilters));
+        assert_eq!(app.route, Route::Search);
+        assert_eq!(
+            app.search_filters_draft
+                .as_ref()
+                .map(|d| d.filters.categories),
+            Some(draft_before.filters.categories),
+            "an unapplied draft survives bare keys"
+        );
+        let _ = app.update(Message::DismissOverlay);
+
+        // Shortcut Help: `?` closes it, other bare keys do nothing.
+        let _ = app.update(Message::OpenShortcutHelp);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::ShortcutHelp));
+        let _ = app.update(Message::BareShortcut(BareShortcut::StepNext));
+        let _ = app.update(Message::BareShortcut(BareShortcut::QuickLook));
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::ShortcutHelp));
+        assert_eq!(app.route, Route::Search);
+        let _ = app.update(Message::BareShortcut(BareShortcut::Help));
+        assert_eq!(app.active_overlay, None);
+
+        // Compact menu: bare `?` is ignored, but its explicit Keyboard Shortcuts action works.
+        let _ = app.update(Message::WindowResized(Size::new(500.0, 400.0)));
+        let _ = app.update(Message::ToggleCompactMenu);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::CompactMenu));
+        let _ = app.update(Message::BareShortcut(BareShortcut::Help));
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::CompactMenu));
+        let _ = app.update(Message::OpenShortcutHelp);
+        assert_eq!(app.active_overlay, Some(ActiveOverlay::ShortcutHelp));
+        let _ = app.update(Message::DismissOverlay);
+
+        // Detail with a sheet open: [ ] Z and Space leave the wallpaper and view alone.
+        let _ = app.update(Message::WindowResized(size));
+        let _ = app.update(Message::GalleryOpenTile {
+            kind: GalleryKind::Search,
+            index: 1,
+        });
+        assert_eq!(app.route, Route::Detail(WallpaperId::new("b")));
+        let _ = app.update(Message::OpenShortcutHelp);
+        for key in [
+            BareShortcut::StepPrev,
+            BareShortcut::StepNext,
+            BareShortcut::ActualPixels,
+            BareShortcut::QuickLook,
+        ] {
+            let _ = app.update(Message::BareShortcut(key));
+        }
+        assert_eq!(app.route, Route::Detail(WallpaperId::new("b")));
+        assert!(!app.detail_actual_pixels);
+        // With no sheet the same keys act normally.
+        let _ = app.update(Message::DismissOverlay);
+        let _ = app.update(Message::BareShortcut(BareShortcut::ActualPixels));
+        assert!(app.detail_actual_pixels);
+    }
+
+    fn accept_inspector_picker(app: &mut WalloraApp, id: &WallpaperId, path: PathBuf) -> u64 {
+        assert!(matches!(
+            app.inspector_download(id),
+            DetailDownloadView::PickingLocation
+        ));
+        let DetailDownloadState::PickingLocation { op_id, .. } =
+            app.detail.as_ref().unwrap().download
+        else {
+            panic!("expected picker");
+        };
+        let _ = app.update(Message::DetailSavePathPicked {
+            op_id,
+            scope: app.session.scope(),
+            id: id.clone(),
+            path: Some(path),
+        });
+        let DetailDownloadState::Downloading { op_id, .. } = app.detail.as_ref().unwrap().download
+        else {
+            panic!("expected pending download");
+        };
+        op_id
+    }
+
+    #[test]
+    fn inspector_save_outcomes_survive_toasts_and_late_background_results() {
+        use iced::advanced::widget::operation::focusable;
+        use iced::keyboard::{Key, key::Named};
+        use iced_runtime::user_interface::UserInterface;
+
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let size = Size::new(1320.0, 840.0);
+        app.ui_prefs.reduce_motion = Some(true);
+        let _ = app.update(Message::WindowResized(size));
+        let _ = app.update(Message::ToggleInspector);
+        assert!(app.layout.inspector_docked);
+        let _ = app.ensure_route_loaded(Route::Home);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(&["a", "b"], 1, 1, None)),
+        );
+        let mut ui = PersistentUi::new(size);
+        let save = Id::new("inspector-save");
+        let scope = app.session.scope();
+        let (a, b) = (WallpaperId::new("a"), WallpaperId::new("b"));
+        let path = paths.0.local_dir.join("wall.jpg");
+        let renamed = paths.0.local_dir.join("wall (1).jpg");
+        let partial = paths.0.local_dir.join("b.part");
+
+        // Dispatch real clicks, but never poll the native picker or download tasks.
+        app.set_gallery_selected(GalleryKind::Home, Some(0));
+        click_focusable(&mut ui, &mut app, &save);
+        let first = accept_inspector_picker(&mut app, &a, path.clone());
+        assert!(matches!(
+            app.inspector_download(&b),
+            DetailDownloadView::Idle
+        ));
+        app.set_gallery_selected(GalleryKind::Home, Some(1));
+        click_focusable(&mut ui, &mut app, &save);
+        let second = accept_inspector_picker(&mut app, &b, path.clone());
+        let _ = app.update(Message::DetailDownloadProgress {
+            op_id: first,
+            scope: scope.clone(),
+            id: a.clone(),
+            bytes_written: 321,
+            total_bytes: None,
+        });
+        assert!(matches!(
+            app.inspector_download(&a),
+            DetailDownloadView::Downloading {
+                bytes_written: 321,
+                total_bytes: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            app.inspector_download(&b),
+            DetailDownloadView::Downloading {
+                bytes_written: 0,
+                ..
+            }
+        ));
+        let failure = Message::DetailDownloadFinished {
+            op_id: second,
+            scope: scope.clone(),
+            id: b.clone(),
+            result: Err(DownloadError::DiskFull {
+                detail: String::new(),
+                part_path: Some(partial.clone()),
+            }),
+        };
+        let _ = app.update(failure.clone());
+        assert!(
+            app.detail.is_none(),
+            "failure must not trigger an automatic retry"
+        );
+        let expire = hud_ticket(&mut app, HudSource::Toast, HudPhase::Expire);
+        // Reduce Motion is on: the expiry removes the toast with no fade step.
+        let _ = app.update(Message::HudTimer(expire));
+        assert!(app.toast.is_none());
+        assert!(matches!(app.inspector_download(&b),
+            DetailDownloadView::Failed { message, part_path: Some(p) }
+                if message.contains("disk space") && p == partial
+        ));
+
+        // Wallpaper A completes later. B must retain its own visible failure and manual retry.
+        let _ = app.update(Message::DetailDownloadFinished {
+            op_id: first,
+            scope: scope.clone(),
+            id: a.clone(),
+            result: Ok(DownloadOutcome {
+                path: renamed.clone(),
+                bytes_written: 1234,
+                dimensions: (1920, 1080),
+                collision_renamed: true,
+            }),
+        });
+        assert!(matches!(app.inspector_download(&a),
+            DetailDownloadView::Saved { path, collision_renamed: true, .. } if path == renamed
+        ));
+        assert!(matches!(
+            app.inspector_download(&b),
+            DetailDownloadView::Failed { .. }
+        ));
+
+        // Enter on the same Save control reopens the native picker. A stale completion doesn't
+        // replace it, and cancelling the retry is not another failure.
+        let cache = ui.cache.take().unwrap();
+        let mut built = UserInterface::build(app.view(), size, cache, &mut ui.renderer);
+        built.operate(&ui.renderer, &mut focusable::focus::<()>(save));
+        ui.cache = Some(built.into_cache());
+        let _ = ui.step(
+            &mut app,
+            iced::Point::ORIGIN,
+            &[key_event(Key::Named(Named::Enter))],
+        );
+        let _ = app.update(failure.clone());
+        assert!(matches!(
+            app.inspector_download(&b),
+            DetailDownloadView::PickingLocation
+        ));
+        let DetailDownloadState::PickingLocation { op_id, .. } =
+            app.detail.as_ref().unwrap().download
+        else {
+            panic!("expected a new picker");
+        };
+        let _ = app.update(Message::DetailSavePathPicked {
+            op_id,
+            scope: scope.clone(),
+            id: b.clone(),
+            path: None,
+        });
+        assert!(matches!(
+            app.inspector_download(&b),
+            DetailDownloadView::Idle
+        ));
+        assert!(app.detail.is_none() && app.background_saves.is_empty());
+
+        sign_in(&mut app, "fixture");
+        let _ = app.update(failure);
+        for id in [&a, &b] {
+            assert!(matches!(
+                app.inspector_download(id),
+                DetailDownloadView::Idle
+            ));
+        }
+        assert!(!path.exists() && !renamed.exists() && !partial.exists());
+    }
+
+    #[test]
+    fn inspector_save_invalid_source_recovers_without_leaving_a_hidden_detail() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let _ = app.ensure_route_loaded(Route::Home);
+        let mut page = sample_page(&["bad"], 1, 1, None);
+        page.data[0].path = "not a URL".into();
+        let _ = deliver_page(&mut app, GalleryKind::Home, 1, Ok(page));
+        app.set_gallery_selected(GalleryKind::Home, Some(0));
+
+        // Only inject picker results: the native dialog and downloader are never polled.
+        let _ = app.update(Message::DetailDownloadOriginal);
+        let DetailDownloadState::PickingLocation { op_id, .. } =
+            app.detail.as_ref().unwrap().download
+        else {
+            panic!("expected native picker");
+        };
+        let _ = app.update(Message::DetailSavePathPicked {
+            op_id,
+            scope: app.session.scope(),
+            id: WallpaperId::new("bad"),
+            path: Some(paths.0.local_dir.join("bad.jpg")),
+        });
+        assert!(app.detail.is_none(), "failed Inspector save leaked Detail");
+        assert!(matches!(
+            app.inspector_download(&WallpaperId::new("bad")),
+            DetailDownloadView::Failed { .. }
+        ));
+        assert_eq!(app.route, Route::Home);
+    }
+
+    /// An Inspector save must not leave an invisible Detail state behind that swallows Copy Link
+    /// feedback, marks every other tile "Saving…" or outlives a cancelled or finished save.
+    #[test]
+    fn inspector_save_leaves_no_hidden_detail_state_behind() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let size = Size::new(1320.0, 840.0);
+        app.ui_prefs.inspector_open = true;
+        let _ = app.update(Message::WindowResized(size));
+        let _ = app.ensure_route_loaded(Route::Home);
+        let _ = deliver_page(
+            &mut app,
+            GalleryKind::Home,
+            1,
+            Ok(sample_page(&["a", "b"], 1, 1, None)),
+        );
+        app.set_gallery_selected(GalleryKind::Home, Some(0));
+
+        // Start a save from the Inspector: the dialog is pending on tile `a`.
+        let _ = app.update(Message::DetailDownloadOriginal);
+        let detail = app.detail.as_ref().expect("headless detail while picking");
+        assert!(matches!(
+            detail.download,
+            DetailDownloadState::PickingLocation { .. }
+        ));
+        assert_eq!(app.route, Route::Home);
+
+        // Copy Link reports through the visible toast, not hidden Detail feedback.
+        let _ = app.update(Message::DetailCopyLink {
+            target: DetailCopyTarget::Page,
+            url: "https://wallhaven.cc/w/a".into(),
+        });
+        assert!(app.toast.is_some(), "copy confirmation is visible");
+        assert!(app.detail.as_ref().unwrap().copy_feedback.is_none());
+
+        // Another selected tile is not "busy" because tile `a` is saving, and Save original on it
+        // never silently does nothing: the pending dialog is explained instead.
+        app.set_gallery_selected(GalleryKind::Home, Some(1));
+        app.toast = None;
+        let _ = app.update(Message::DetailDownloadOriginal);
+        assert!(app.toast.is_some(), "second save explains the open dialog");
+        assert!(matches!(
+            app.detail.as_ref().map(|d| (&d.wallpaper_id, &d.download)),
+            Some((id, DetailDownloadState::PickingLocation { .. })) if id.as_str() == "a"
+        ));
+
+        // Cancelling the native dialog drops the headless state.
+        let (op_id, scope) = match &app.detail.as_ref().unwrap().download {
+            DetailDownloadState::PickingLocation { op_id, scope, .. } => (*op_id, scope.clone()),
+            _ => panic!("expected the pending Save dialog"),
+        };
+        let _ = app.update(Message::DetailSavePathPicked {
+            op_id,
+            scope,
+            id: WallpaperId::new("a"),
+            path: None,
+        });
+        assert!(
+            app.detail.is_none(),
+            "cancelled Inspector save leaves no state"
+        );
+        assert_eq!(app.route, Route::Home);
+    }
+
+    /// "Clear filters" resets only the filters; the toolbar "Clear" still resets everything.
+    #[test]
+    fn empty_state_clear_filters_keeps_the_query() {
+        let paths = TestPaths::new();
+        let mut app = test_app(&paths);
+        let _ = app.update(Message::Navigate(Route::Search));
+        let _ = app.update(Message::SearchQueryChanged("mountains".into()));
+        let _ = app.update(Message::SearchToggleCategory(Category::Anime));
+        let _ = app.update(Message::SearchSubmit);
+        let defaults = DiscoveryFilters::from_defaults(&app.session.browse_defaults());
+        assert_ne!(*app.search.controller.filters(), defaults);
+
+        let task = app.update(Message::SearchClearFilters);
+        assert!(task.units() > 0, "filters changed, so the gallery reloads");
+        assert_eq!(*app.search.controller.filters(), defaults);
+        assert_eq!(app.search_query_input, "mountains", "typed query is kept");
+        assert_eq!(
+            app.search.controller.query_for_page(1).q.as_deref(),
+            Some("mountains"),
+            "committed terms are kept"
+        );
+
+        // Nothing to clear: no reload, and the empty-state button stays hidden.
+        assert_eq!(app.update(Message::SearchClearFilters).units(), 0);
+        let _ = app.view();
+
+        // The toolbar Clear resets the query as well.
+        let _ = app.update(Message::SearchToggleCategory(Category::Anime));
+        let _ = app.update(Message::SearchSubmit);
+        let _ = app.update(Message::SearchClear);
+        assert!(app.search_query_input.is_empty());
     }
 }

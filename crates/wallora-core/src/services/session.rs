@@ -6,9 +6,9 @@ use thiserror::Error;
 
 use crate::domain::{
     AccountId, AccountRecord, BrowseDefaults, CacheCapError, CollectionSummary, CredentialStore,
-    IdentityCheckOutcome, LocalPreferences, ProxyConfig, ProxyError, SecretString, SessionKind,
-    SessionScope, UiPreferences, UserSettings, UsernameVerification, validate_cache_cap_preference,
-    validate_username,
+    IdentityCheckOutcome, LocalPreferences, ProxyConfig, ProxyError, PurityMask, SecretString,
+    SessionKind, SessionScope, UiPreferences, UserSettings, UsernameVerification,
+    validate_cache_cap_preference, validate_username,
 };
 use crate::provider::{Provider, ProviderError, WallhavenClient};
 use crate::services::cache::{
@@ -166,6 +166,15 @@ pub struct AccountRefreshPayload {
     pub user_settings: Result<UserSettings, ProviderError>,
     pub own_collections: Result<Vec<CollectionSummary>, ProviderError>,
     pub identity_outcome: Option<IdentityCheckOutcome>,
+}
+
+fn revokes_account(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::Unauthorized
+            | ProviderError::MissingCredential
+            | ProviderError::InvalidCredential
+    )
 }
 
 /// Async refresh for an active signed-in account. Always uses the existing `Provider` seam and
@@ -347,6 +356,7 @@ pub struct SessionManager {
     own_collections: Option<Vec<CollectionSummary>>,
     local_preferences: LocalPreferences,
     notice: Option<SessionNotice>,
+    notice_revision: u64,
 }
 
 impl SessionManager {
@@ -451,6 +461,7 @@ impl SessionManager {
             own_collections: None,
             local_preferences,
             notice,
+            notice_revision: 0,
         }
     }
 
@@ -482,20 +493,30 @@ impl SessionManager {
         self.notice.as_ref()
     }
 
+    /// Changes whenever a notice is published or cleared, including repeated text.
+    pub fn notice_revision(&self) -> u64 {
+        self.notice_revision
+    }
+
     pub fn set_notice(&mut self, notice: Option<SessionNotice>) {
         self.notice = notice;
+        self.notice_revision = self.notice_revision.wrapping_add(1);
     }
 
     pub fn can_sign_in(&self) -> bool {
         self.storage.is_durable()
     }
 
-    /// Returns the effective browse defaults for the current session: upstream `UserSettings`
-    /// when signed in and loaded, or audited Guest defaults otherwise.
+    /// Returns browse defaults for the current scope, including signed-in ratings while
+    /// upstream account settings are loading or temporarily unavailable.
     pub fn browse_defaults(&self) -> BrowseDefaults {
         match (&self.scope.kind, &self.user_settings) {
             (SessionKind::Account(_), Some(settings)) => settings.to_browse_defaults(),
-            _ => BrowseDefaults::guest(),
+            (SessionKind::Account(_), None) => BrowseDefaults {
+                purity: PurityMask::ALL,
+                ..BrowseDefaults::guest()
+            },
+            (SessionKind::Guest, _) => BrowseDefaults::guest(),
         }
     }
 
@@ -589,7 +610,7 @@ impl SessionManager {
                     .collect()
             })
             .unwrap_or_else(|_| self.active_account.clone().into_iter().collect());
-        self.notice = Some(match probe.verification {
+        self.set_notice(Some(match probe.verification {
             UsernameVerification::Verified => {
                 SessionNotice::info("Signed in and username verified.")
             }
@@ -602,7 +623,7 @@ impl SessionManager {
             UsernameVerification::Inconclusive => SessionNotice::warning(
                 "Signed in with a valid API key. Username verification was inconclusive; retry later.",
             ),
-        });
+        }));
 
         if self.user_settings.is_none()
             && let Some(notice) = &mut self.notice
@@ -610,7 +631,7 @@ impl SessionManager {
             notice.level = NoticeLevel::Warning;
             notice
                 .message
-                .push_str(" Wallhaven settings could not be read; using Guest browse defaults.");
+                .push_str(" Wallhaven settings could not be read. Using default browse settings.");
         }
 
         Ok(SignInCommitOutcome::Applied {
@@ -634,10 +655,15 @@ impl SessionManager {
             return RefreshOutcome::DiscardedStale;
         };
 
-        if matches!(payload.user_settings, Err(ProviderError::Unauthorized))
-            || matches!(payload.own_collections, Err(ProviderError::Unauthorized))
+        if let Some(error) = [
+            payload.user_settings.as_ref().err(),
+            payload.own_collections.as_ref().err(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|error| revokes_account(error))
         {
-            let notice = self.revoke_active_account(&account_id);
+            let notice = self.revoke_active_account(&account_id, error);
             return RefreshOutcome::KeyRevoked(notice);
         }
 
@@ -657,7 +683,7 @@ impl SessionManager {
         {
             if err.is_local_credential_error() {
                 let warning = SessionNotice::warning(err.user_message());
-                self.notice = Some(warning.clone());
+                self.set_notice(Some(warning.clone()));
                 return RefreshOutcome::Applied {
                     warning: Some(warning),
                 };
@@ -736,11 +762,11 @@ impl SessionManager {
         }
 
         if let Some(w) = &warning {
-            self.notice = Some(w.clone());
+            self.set_notice(Some(w.clone()));
         } else {
-            self.notice = Some(SessionNotice::info(
+            self.set_notice(Some(SessionNotice::info(
                 "Account settings and collections refreshed.",
-            ));
+            )));
         }
 
         RefreshOutcome::Applied { warning }
@@ -750,8 +776,8 @@ impl SessionManager {
     /// mid-session key-revocation handling.
     ///
     /// - Stale scope/generation -> `ScopedResponse::Stale` (discarded, never revokes active session).
-    /// - `401 Unauthorized` on an active account -> bumps generation, purges caches, signs out,
-    ///   and returns `ScopedResponse::Revoked(notice)`.
+    /// - A rejected, missing or invalid key on an active account bumps generation, purges
+    ///   caches, signs out and returns `ScopedResponse::Revoked(notice)`.
     /// - `401 Unauthorized` on a Guest request (e.g. guest requesting NSFW) -> returns
     ///   `ScopedResponse::Ready(Err(ProviderError::Unauthorized))` so upstream's restriction is
     ///   shown without adding client-side filtering or triggering account revocation.
@@ -764,10 +790,11 @@ impl SessionManager {
             return ScopedResponse::Stale;
         }
 
-        if matches!(result, Err(ProviderError::Unauthorized))
+        if let Err(error) = &result
+            && revokes_account(error)
             && let SessionKind::Account(account_id) = &request_scope.kind
         {
-            let notice = self.revoke_active_account(account_id);
+            let notice = self.revoke_active_account(account_id, error);
             return ScopedResponse::Revoked(notice);
         }
 
@@ -815,23 +842,37 @@ impl SessionManager {
         ))
     }
 
-    fn revoke_active_account(&mut self, account_id: &AccountId) -> SessionNotice {
-        let message = match self.retire_account(account_id) {
-            Ok(true) => "Your API key was rejected by Wallhaven (401). Signed out and cleared local account data. Sign in again with a valid API key.".into(),
-            Ok(false) => format!("Your API key was rejected by Wallhaven (401). Signed out. {}", Self::pending_cleanup_notice().message),
+    fn revoke_active_account(
+        &mut self,
+        account_id: &AccountId,
+        error: &ProviderError,
+    ) -> SessionNotice {
+        let reason = match error {
+            ProviderError::Unauthorized => "Your API key was rejected by Wallhaven (401).",
+            ProviderError::MissingCredential => {
+                "Your saved API key is missing from Windows Credential Manager."
+            }
+            _ => "Your saved API key contains invalid data.",
+        };
+        let cleared =
+            "Signed out and cleared local account data. Sign in again with a valid API key.";
+        let detail = match self.retire_account(account_id) {
+            Ok(true) => cleared.into(),
+            Ok(false) => format!("Signed out. {}", Self::pending_cleanup_notice().message),
             Err(err) => {
                 tracing::warn!(%err, "could not record revoked credential cleanup");
                 self.clear_account_views();
                 self.accounts.retain(|a| &a.id != account_id);
                 if Self::clean_account(&*self.storage, &*self.credentials, account_id) {
-                    "Your API key was rejected by Wallhaven (401). Signed out and cleared local account data. Sign in again with a valid API key.".into()
+                    cleared.into()
                 } else {
-                    "Your API key was rejected by Wallhaven (401). Signed out. Some local account data or the saved key could not be removed.".into()
+                    "Signed out. Some local account data or the saved key could not be removed."
+                        .into()
                 }
             }
         };
-        let notice = SessionNotice::error(message);
-        self.notice = Some(notice.clone());
+        let notice = SessionNotice::error(format!("{reason} {detail}"));
+        self.set_notice(Some(notice.clone()));
         self.cache_sink.on_scope_transition(CacheScopeTransition {
             new_scope: self.scope.clone(),
             purge_account: Some(account_id.clone()),
@@ -872,9 +913,9 @@ impl SessionManager {
                 )),
             ),
         };
-        self.notice = Some(warning.clone().unwrap_or_else(|| {
+        self.set_notice(Some(warning.clone().unwrap_or_else(|| {
             SessionNotice::info("Signed out to Guest and cleared account caches.")
-        }));
+        })));
         LogoutOutcome {
             scope: self.scope.clone(),
             logged_out_account,
@@ -927,13 +968,13 @@ impl SessionManager {
             self.accounts = list.into_iter().map(require_fresh_verification).collect();
         }
 
-        self.notice = Some(SessionNotice::info(format!(
+        self.set_notice(Some(SessionNotice::info(format!(
             "Switched active account to {}.",
             self.active_account
                 .as_ref()
                 .map(|a| a.username.as_str())
                 .unwrap_or("account")
-        )));
+        ))));
 
         Ok(SwitchOutcome {
             scope: self.scope.clone(),
@@ -958,7 +999,7 @@ impl SessionManager {
         if let Ok(list) = self.storage.list_accounts() {
             self.accounts = list.into_iter().map(require_fresh_verification).collect();
         }
-        self.notice = Some(SessionNotice::info("Switched to Guest mode."));
+        self.set_notice(Some(SessionNotice::info("Switched to Guest mode.")));
         Ok(self.scope.clone())
     }
 
@@ -986,7 +1027,7 @@ impl SessionManager {
                 CacheCapUpdateError::Storage
             })?;
         self.local_preferences = updated_prefs;
-        self.notice = Some(SessionNotice::info("Updated local image cache cap."));
+        self.set_notice(Some(SessionNotice::info("Updated local image cache cap.")));
         Ok(cap_bytes)
     }
 
@@ -1035,7 +1076,7 @@ impl SessionManager {
             })?;
         client.publish_proxy(candidate);
         self.local_preferences = updated_prefs;
-        self.notice = Some(SessionNotice::info("Updated local proxy preference."));
+        self.set_notice(Some(SessionNotice::info("Updated local proxy preference.")));
         Ok(applied)
     }
 

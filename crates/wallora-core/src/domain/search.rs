@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::Wallpaper;
+use crate::domain::{SearchTerms, Wallpaper};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CategoryMask {
@@ -77,6 +77,16 @@ pub enum Sorting {
 }
 
 impl Sorting {
+    /// Wallhaven ranks matching terms by default. Its Latest listing also works
+    /// for blank and exclusion-only queries, where Relevance returns no items.
+    pub fn for_search(preference: Option<Self>, terms: &SearchTerms) -> Self {
+        match preference {
+            None | Some(Self::Relevance) if !terms.supports_relevance() => Self::DateAdded,
+            None => Self::Relevance,
+            Some(sorting) => sorting,
+        }
+    }
+
     pub fn as_param(self) -> &'static str {
         match self {
             Self::DateAdded => "date_added",
@@ -223,9 +233,8 @@ impl SearchQuery {
     /// Serializes documented API query parameters in deterministic key order.
     pub fn to_query_pairs(&self) -> Vec<(&'static str, String)> {
         let mut pairs = Vec::new();
-        if let Some(q) = &self.q
-            && !q.is_empty()
-        {
+        let query = self.q.as_ref().filter(|q| !q.trim().is_empty());
+        if let Some(q) = query {
             pairs.push(("q", q.clone()));
         }
         if let Some(categories) = self.categories {
@@ -235,18 +244,28 @@ impl SearchQuery {
             pairs.push(("purity", purity.to_param()));
         }
         if let Some(sorting) = self.sorting {
+            let sorting = if sorting == Sorting::Relevance {
+                Sorting::for_search(
+                    Some(sorting),
+                    &SearchTerms::raw(query.map_or("", String::as_str)),
+                )
+            } else {
+                sorting
+            };
             pairs.push(("sorting", sorting.as_param().to_string()));
         }
         if let Some(order) = self.order {
             pairs.push(("order", order.as_param().to_string()));
         }
-        if let Some(top_range) = self.top_range {
+        if let Some(top_range) = self
+            .top_range
+            .filter(|_| self.sorting == Some(Sorting::Toplist))
+        {
             pairs.push(("topRange", top_range.as_param().to_string()));
         }
         if let Some(atleast) = self.atleast {
             pairs.push(("atleast", atleast.to_string()));
-        }
-        if !self.resolutions.is_empty() {
+        } else if !self.resolutions.is_empty() {
             let joined = self
                 .resolutions
                 .iter()
@@ -272,7 +291,10 @@ impl SearchQuery {
         if let Some(page) = self.page {
             pairs.push(("page", page.to_string()));
         }
-        if let Some(seed) = &self.seed
+        if let Some(seed) = self
+            .seed
+            .as_ref()
+            .filter(|_| self.sorting == Some(Sorting::Random))
             && !seed.is_empty()
         {
             pairs.push(("seed", seed.clone()));

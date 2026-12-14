@@ -426,7 +426,7 @@ async fn verified_account_loads_own_collection_items_with_purity_and_pagination(
         .expect("verified account can view own collection items");
     assert_eq!(req1.scope, scope);
     assert_eq!(req1.collection_id, 11);
-    assert_eq!(req1.purity, PurityMask::SFW_ONLY);
+    assert_eq!(req1.purity, PurityMask::ALL);
     assert_eq!(req1.page, 1);
 
     let resp1 = fetch_collection_items(&provider, req1).await;
@@ -435,19 +435,20 @@ async fn verified_account_loads_own_collection_items_with_purity_and_pagination(
         ApplyOutcome::Applied { added: 2 }
     );
     assert!(controller.can_load_more());
+    assert_eq!(controller.items()[0].purity, Purity::Nsfw);
 
-    // Changing purity reloads page 1 with the new purity parameter.
+    // Narrowing purity reloads page 1 and applies to subsequent pages.
     let purity_req = controller
-        .set_purity(PurityMask::ALL)
+        .set_purity(PurityMask::SFW_ONLY)
         .expect("purity change triggers reload");
-    assert_eq!(purity_req.purity, PurityMask::ALL);
+    assert_eq!(purity_req.purity, PurityMask::SFW_ONLY);
     assert_eq!(purity_req.page, 1);
-    let resp1_all = fetch_collection_items(&provider, purity_req).await;
+    let resp1_sfw = fetch_collection_items(&provider, purity_req).await;
     assert_eq!(
-        controller.apply_items_response(&mut session, resp1_all),
+        controller.apply_items_response(&mut session, resp1_sfw),
         ApplyOutcome::Applied { added: 2 }
     );
-    assert_eq!(controller.items()[0].purity, Purity::Nsfw);
+    assert_eq!(controller.items()[0].purity, Purity::Sfw);
 
     let req2 = controller.request_next_page().expect("page 2 available");
     assert_eq!(req2.page, 2);
@@ -462,8 +463,10 @@ async fn verified_account_loads_own_collection_items_with_purity_and_pagination(
 
     let calls = provider.items_calls();
     assert_eq!(calls[0].page, None);
-    assert_eq!(calls[1].purity, Some(PurityMask::ALL));
+    assert_eq!(calls[0].purity, Some(PurityMask::ALL));
+    assert_eq!(calls[1].purity, Some(PurityMask::SFW_ONLY));
     assert_eq!(calls[2].page, Some(2));
+    assert_eq!(calls[2].purity, Some(PurityMask::SFW_ONLY));
 }
 
 #[tokio::test]

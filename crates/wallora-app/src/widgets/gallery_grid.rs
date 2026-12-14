@@ -13,18 +13,21 @@ use wallora_core::services::{DiscoveryStatus, OPEN_ON_WALLHAVEN_LABEL};
 use crate::icons::{Icon, icon};
 use crate::message::{GalleryKind, Message, Route};
 use crate::theme::{
-    FONT_MEDIUM, FONT_SEMIBOLD, bento_card_style, card_style, palette, primary_button_style,
+    FONT_MEDIUM, FONT_SEMIBOLD, palette, primary_button_style, recessed_style,
     secondary_button_style, slim_scrollable_style, status_tint_style,
 };
 use crate::widgets::focus::{FocusRing, focusable_button};
+use crate::widgets::scroll_chain::page_scroller;
 use crate::widgets::thumbnail::{self, TILE_CARD_H, ThumbnailCardProps, ThumbnailViewState};
 
 pub const TILE_GAP: f32 = 14.0;
-pub const GRID_PADDING: f32 = 10.0;
+pub const GRID_PADDING: f32 = crate::theme::glass::PANE_INSET;
 pub const SCROLLBAR_RESERVE: f32 = 10.0;
 pub const OVERSCAN_ROWS: usize = 1;
 pub const INFINITE_SCROLL_ROWS_THRESHOLD: f32 = 2.0;
-pub const SIDEBAR_WIDTH: f32 = 236.0;
+/// Shortest tile the grid ever draws.
+pub const MIN_TILE_HEIGHT: f32 = 132.0;
+pub const SIDEBAR_WIDTH: f32 = 182.0;
 pub const INSPECTOR_WIDTH: f32 = 320.0;
 const INSPECTOR_DOCK_MIN_WIDTH: f32 = 1100.0;
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1320.0, 840.0);
@@ -89,7 +92,15 @@ impl LayoutMetrics {
             ShellBreakpoint::Intermediate => 18.0,
             ShellBreakpoint::Compact => 14.0,
         };
-        let vertical_gutter = if compact_height { 8.0 } else { 14.0 };
+        // Windows below 300 px tall (a 720x370 work area at 150% scale) trim the gutter further
+        // so one full tile row still fits.
+        let vertical_gutter = if height < 300.0 {
+            4.0
+        } else if compact_height {
+            8.0
+        } else {
+            14.0
+        };
         let header_height = if compact_height || breakpoint == ShellBreakpoint::Compact {
             44.0
         } else {
@@ -160,11 +171,8 @@ impl LayoutMetrics {
     }
 
     pub fn gallery_avail_height(self) -> f32 {
-        let top_bar = if self.sidebar_visible {
-            self.gallery_toolbar_height
-        } else {
-            self.header_height + self.gallery_toolbar_height
-        };
+        // The unified window titlebar now spans the source rail as well as the content pane.
+        let top_bar = self.header_height + self.gallery_toolbar_height;
         (self.window_height - top_bar - self.vertical_gutter * 2.0).max(120.0)
     }
 }
@@ -295,11 +303,19 @@ impl GridMetrics {
 
     pub fn tile_height(&self) -> f32 {
         let max_h = if self.compact_height {
-            TILE_CARD_H
+            // Short windows shrink the tile (never below the 132 px floor) so one whole row, plus
+            // the grid padding above it, fits the gallery viewport instead of being cut off.
+            TILE_CARD_H.min(
+                (self.viewport_height - GRID_PADDING)
+                    .floor()
+                    .max(MIN_TILE_HEIGHT),
+            )
         } else {
             340.0
         };
-        (self.tile_width() / 1.6).round().clamp(132.0, max_h)
+        (self.tile_width() / 1.6)
+            .round()
+            .clamp(MIN_TILE_HEIGHT, max_h)
     }
 
     pub fn row_height(&self) -> f32 {
@@ -424,6 +440,7 @@ impl GridMetrics {
     }
 }
 
+/// State shared by gallery routes that render equal-width tiles.
 pub struct GalleryGridView<'a, F>
 where
     F: Fn(&Wallpaper) -> ThumbnailViewState<'a>,
@@ -492,14 +509,11 @@ where
     }
 
     for r in first_row..=last_row {
+        let start = r * cols;
+        let row_items = &state.items[start..(start + cols).min(state.items.len())];
         let mut r_row = row![].spacing(TILE_GAP);
-        for c in 0..cols {
-            let idx = r * cols + c;
-            if idx >= state.items.len() {
-                r_row = r_row.push(Space::new().width(tile_w).height(tile_h));
-                continue;
-            }
-            let wallpaper = &state.items[idx];
+        for (c, wallpaper) in row_items.iter().enumerate() {
+            let idx = start + c;
             let thumb_state = (state.thumbnail_state)(wallpaper);
             let is_hovered = state.hovered == Some(idx);
             let tile_scale = if is_hovered { state.hover_scale } else { 1.0 };
@@ -584,15 +598,20 @@ where
                 Some(total) => format!("Showing {} of {} wallpapers", state.items.len(), total),
                 None => format!("Showing {} wallpapers", state.items.len()),
             };
-            let mut footer_row = row![text(summary).size(12).color(palette::TEXT_SECONDARY)]
-                .spacing(12)
-                .align_y(Alignment::Center);
+            let mut footer_row = row![
+                text(summary)
+                    .size(12)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette::TEXT_SECONDARY)
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
             // Iced emits no scroll events when the content does not overflow, so a short page on
             // a tall window could never paginate. An explicit button always offers the next page.
             if state.can_load_more {
                 footer_row = footer_row.push(focusable_button(
                     gallery_load_more_id(state.kind),
-                    button(text("Load more").size(12).font(FONT_MEDIUM))
+                    button(text("Load more").size(12).font(FONT_SEMIBOLD))
                         .padding([6, 14])
                         .style(secondary_button_style()),
                     Some(Message::GalleryLoadMore(state.kind)),
@@ -601,23 +620,27 @@ where
             container(footer_row).padding([12, 0]).into()
         }
     };
-    grid_rows = grid_rows.push(footer);
+    grid_rows = grid_rows
+        .push(container(footer).style(crate::theme::reading_tint_style(!state.solid_fallback)));
 
     let kind = state.kind;
     let grid_scroll = FocusRing::new(
         state.gallery_focus_id.clone(),
-        scrollable(container(grid_rows).padding(GRID_PADDING))
-            .id(state.scrollable_id.clone())
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(slim_scrollable_style())
-            .on_scroll(move |vp| Message::GalleryScrolled {
-                kind,
-                offset_y: vp.absolute_offset().y,
-                viewport_width: vp.bounds().width,
-                viewport_height: vp.bounds().height,
-                content_height: vp.content_bounds().height,
-            }),
+        page_scroller(
+            state.scrollable_id.clone(),
+            scrollable(container(grid_rows).padding(GRID_PADDING))
+                .id(state.scrollable_id.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(slim_scrollable_style())
+                .on_scroll(move |vp| Message::GalleryScrolled {
+                    kind,
+                    offset_y: vp.absolute_offset().y,
+                    viewport_width: vp.bounds().width,
+                    viewport_height: vp.bounds().height,
+                    content_height: vp.content_bounds().height,
+                }),
+        ),
     )
     .on_command_wheel(|y| Message::AdjustTileTargetWidth(if y > 0.0 { 24 } else { -24 }))
     .focus_on_click(true)
@@ -655,25 +678,96 @@ where
         .into()
 }
 
+/// The number of placeholders describes the viewport only, never fake items or progress.
+fn skeleton_shape(metrics: &GridMetrics) -> (usize, usize) {
+    let columns = metrics.columns().clamp(1, 10);
+    let rows = if metrics.compact_height {
+        1
+    } else {
+        ((metrics.viewport_height / metrics.row_height().max(1.0)).ceil() as usize).clamp(1, 2)
+    };
+    (columns, rows)
+}
+
+fn search_loading_sheet<'a>(metrics: &GridMetrics, native_backdrop: bool) -> Element<'a, Message> {
+    use crate::theme::{hc, is_high_contrast};
+    let (columns, rows) = skeleton_shape(metrics);
+    let label = container(
+        text("Loading wallpapers\u{2026}")
+            .size(13)
+            .font(FONT_MEDIUM)
+            .color(palette::TEXT_SECONDARY),
+    )
+    .style(crate::theme::reading_tint_style(native_backdrop));
+    let mut sheet = column![label].spacing(8);
+    for _ in 0..rows {
+        let mut placeholders = row![].spacing(TILE_GAP);
+        for _ in 0..columns {
+            // Static by design: no shimmer, thumbnail URLs, modelled percentage or focus stops.
+            let shape = container(Space::new().width(Length::Fill).height(Length::Fill))
+                .width(Length::Fill)
+                .height((metrics.tile_height() - 35.0).max(56.0))
+                .style(|theme| iced::widget::container::Style {
+                    background: Some(
+                        if is_high_contrast(theme) {
+                            hc::FACE
+                        } else {
+                            palette::SURFACE
+                        }
+                        .into(),
+                    ),
+                    border: iced::Border {
+                        color: if is_high_contrast(theme) {
+                            hc::TEXT
+                        } else {
+                            palette::BORDER_SUBTLE
+                        },
+                        width: 1.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            placeholders = placeholders.push(shape);
+        }
+        sheet = sheet.push(placeholders.width(Length::Fill));
+    }
+    container(sheet)
+        .padding(GRID_PADDING)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .into()
+}
+
 fn empty_or_error_state<'a, F>(state: &GalleryGridView<'a, F>) -> Element<'a, Message>
 where
     F: Fn(&Wallpaper) -> ThumbnailViewState<'a>,
 {
+    if state.kind == GalleryKind::Search && matches!(state.status, DiscoveryStatus::Loading) {
+        return search_loading_sheet(state.metrics, !state.solid_fallback);
+    }
     let inner: Element<'a, Message> = match state.status {
-        DiscoveryStatus::Idle | DiscoveryStatus::Loading => container(
+        // Idle means no request has been made. Never claim a load just to fill the canvas.
+        DiscoveryStatus::Idle if state.kind == GalleryKind::Search => {
             column![
-                icon(Icon::Sparkles, 24.0, palette::ACCENT),
-                text("Loading wallpapers…")
-                    .size(15)
-                    .font(FONT_MEDIUM)
-                    .color(palette::TEXT_PRIMARY),
-            ]
-            .spacing(10)
-            .align_x(Alignment::Center),
-        )
-        .padding(28)
-        .style(bento_card_style())
-        .into(),
+            text("What do you want on your desktop?").size(19).font(FONT_SEMIBOLD)
+                .color(palette::TEXT_PRIMARY),
+            text("Try a subject like mountains, or use @username to find an uploader's wallpapers.")
+                .size(13).color(palette::TEXT_SECONDARY),
+        ]
+            .spacing(6)
+            .into()
+        }
+        DiscoveryStatus::Idle => text("No wallpapers loaded yet.")
+            .size(15)
+            .font(FONT_MEDIUM)
+            .color(palette::TEXT_SECONDARY)
+            .into(),
+        DiscoveryStatus::Loading => text("Loading wallpapers\u{2026}")
+            .size(15)
+            .font(FONT_MEDIUM)
+            .color(palette::TEXT_SECONDARY)
+            .into(),
         DiscoveryStatus::Empty => {
             let mut actions = row![focusable_button(
                 gallery_empty_refresh_id(state.kind),
@@ -698,35 +792,35 @@ where
                             clear_id.clone(),
                             button(text("Clear filters").size(13).font(FONT_MEDIUM))
                                 .padding([8, 16])
-                                .on_press(Message::SearchClear)
+                                .on_press(Message::SearchClearFilters)
                                 .style(secondary_button_style()),
                         )
-                        .on_activate(Message::SearchClear)
-                        .radius(9.0)
+                        .on_activate(Message::SearchClearFilters)
+                        .radius(crate::theme::glass::RADIUS_CONTROL)
                         .into()
                     } else {
                         button(text("Clear filters").size(13).font(FONT_MEDIUM))
                             .padding([8, 16])
-                            .on_press(Message::SearchClear)
+                            .on_press(Message::SearchClearFilters)
                             .style(secondary_button_style())
                             .into()
                     };
                 actions = actions.push(clear_btn);
             }
-            container(
-                column![
-                    icon(Icon::Search, 24.0, palette::TEXT_SECONDARY),
-                    text(state.empty_message)
-                        .size(15)
-                        .font(FONT_MEDIUM)
-                        .color(palette::TEXT_PRIMARY),
-                    actions,
-                ]
-                .spacing(12)
-                .align_x(Alignment::Center),
-            )
-            .padding(28)
-            .style(bento_card_style())
+            let next = match state.kind {
+                GalleryKind::Search => "Try a broader keyword or change your filters.",
+                GalleryKind::Home => "Switch feeds or refresh to check again.",
+                _ => "Refresh to check this gallery again.",
+            };
+            column![
+                text(state.empty_message)
+                    .size(18)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette::TEXT_PRIMARY),
+                text(next).size(13).color(palette::TEXT_SECONDARY),
+                actions.wrap().vertical_spacing(6),
+            ]
+            .spacing(8)
             .into()
         }
         DiscoveryStatus::Failed { error, .. } => {
@@ -769,64 +863,65 @@ where
                 ));
             }
 
-            let (heading, heading_color, message_text, border_color) = match error {
-                ProviderError::RateLimited { .. } => (
-                    "Rate limit reached",
-                    palette::WARNING,
-                    error.user_message(),
-                    palette::WARNING,
-                ),
-                ProviderError::Forbidden if is_similar_forbidden => (
-                    "Wallhaven refused this similar search",
-                    palette::ERROR_TEXT,
-                    error.user_message(),
-                    palette::ERROR_TEXT,
-                ),
-                _ => (
-                    "Could not load wallpapers",
-                    palette::ERROR_TEXT,
-                    error.user_message(),
-                    palette::ERROR_TEXT,
-                ),
+            let (heading, heading_color) = match error {
+                ProviderError::RateLimited { .. } => ("Rate limit reached", palette::WARNING),
+                ProviderError::Forbidden if is_similar_forbidden => {
+                    ("Wallhaven refused this similar search", palette::ERROR_TEXT)
+                }
+                _ => ("Could not load wallpapers", palette::ERROR_TEXT),
             };
 
-            container(
-                column![
-                    text(heading)
-                        .size(16)
-                        .font(FONT_SEMIBOLD)
-                        .color(heading_color),
-                    text(message_text).size(13).color(palette::TEXT_SECONDARY),
-                    actions,
-                ]
-                .spacing(10)
-                .align_x(Alignment::Center),
-            )
-            .padding(28)
-            .style(card_style(border_color, 1.0))
+            column![
+                text(heading)
+                    .size(18)
+                    .font(FONT_SEMIBOLD)
+                    .color(heading_color),
+                text(error.user_message())
+                    .size(13)
+                    .color(palette::TEXT_SECONDARY),
+                actions.wrap().vertical_spacing(6),
+            ]
+            .spacing(8)
             .into()
         }
-        DiscoveryStatus::Ready => container(
-            text("No wallpapers loaded.")
-                .size(14)
-                .color(palette::TEXT_SECONDARY),
-        )
-        .padding(28)
-        .style(bento_card_style())
-        .into(),
+        DiscoveryStatus::Ready => text("No wallpapers loaded.")
+            .size(14)
+            .color(palette::TEXT_SECONDARY)
+            .into(),
     };
 
-    container(inner)
+    // Status occupies the same library canvas as the results. A bounded reading column
+    // keeps recovery next to the actual error; a short window can scroll to each action.
+    let notice = container(inner)
+        .padding(if state.metrics.compact_height { 10 } else { 18 })
+        .max_width(480)
         .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
+        .style(recessed_style(10.0));
+    container(
+        scrollable(
+            container(notice).style(crate::theme::reading_tint_style(!state.solid_fallback)),
+        )
+        .style(slim_scrollable_style())
+        .height(Length::Shrink),
+    )
+    .max_width(490)
+    .width(Length::Fill)
+    .padding([4, 6])
+    .into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_skeleton_follows_gallery_columns_and_limits_short_windows() {
+        let mut m = GridMetrics::default();
+        m.set_window_size(480.0, 247.0);
+        assert_eq!(skeleton_shape(&m), (m.columns(), 1));
+        m.set_window_size(1600.0, 900.0);
+        assert_eq!(skeleton_shape(&m), (m.columns(), 2));
+    }
 
     #[test]
     fn columns_adapt_to_viewport_zoom_and_high_res_widths() {
